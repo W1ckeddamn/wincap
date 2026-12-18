@@ -413,6 +413,13 @@ fn spawn_record(title: &str, out: &Path, secs: &str) -> Recording {
 }
 
 fn spawn(mut cmd: Command) -> Recording {
+    // The real mouse pointer must not leak into recordings of test windows: a pointer passing
+    // over a "static" or "black" window changes its frames. Cursor tests opt back in.
+    let is_record = cmd.get_args().any(|a| a == "record");
+    let keeps_cursor = cmd.get_envs().any(|(k, _)| k == "WINCAP_E2E_KEEP_CURSOR");
+    if is_record && !keeps_cursor {
+        cmd.arg("--no-cursor");
+    }
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1979,6 +1986,7 @@ fn cursor_shows_up_in(mode: &str) {
     let run = |out: &Path, extra: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
         cmd.args(["record", &win.title, "-d", "1", "--capture", mode])
+            .env("WINCAP_E2E_KEEP_CURSOR", "1")
             .args(extra)
             .arg("-o")
             .arg(out);

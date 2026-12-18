@@ -28,7 +28,8 @@ use windows::core::w;
 static WINDOW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct TestWindow {
-    // Объявлено первым: освобождается после остальных полей (после закрытия окна в Drop).
+    // Поля освобождаются в порядке объявления, но уже после тела `Drop`, которое закрывает окно:
+    // блокировка снимается, когда окна больше нет.
     _serial: std::sync::MutexGuard<'static, ()>,
     hwnd: isize,
     thread_id: u32,

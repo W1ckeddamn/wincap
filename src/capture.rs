@@ -138,6 +138,8 @@ pub enum CaptureError {
     NoFrames,
     /// Ошибка Windows Graphics Capture.
     Capture(String),
+    /// Несовместимые параметры (например, `--split` вместе с `--audio`).
+    InvalidOptions(&'static str),
     /// Ошибка кодирования; `output` нужен для подсказки.
     Encode { err: EncodeError, output: PathBuf },
 }
@@ -157,6 +159,7 @@ impl fmt::Display for CaptureError {
                 "захват не отдал ни одного кадра (окно нулевого размера или не рисуется)"
             ),
             Self::Capture(e) => write!(f, "ошибка захвата окна: {e}"),
+            Self::InvalidOptions(why) => write!(f, "{why}"),
             Self::Encode { err, output } => {
                 write!(f, "{err}")?;
                 if matches!(
@@ -450,6 +453,11 @@ fn start_source(opts: &RecordOptions, shared: &Arc<Shared>) -> Result<Box<dyn So
 
 /// Записывает окно `opts.hwnd` в `opts.output` до `stop`, `duration` или закрытия окна.
 pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummary, CaptureError> {
+    if opts.split.is_some() && opts.audio {
+        return Err(CaptureError::InvalidOptions(
+            "--split пока нельзя сочетать с --audio: звук пишется одним файлом",
+        ));
+    }
     let ffmpeg = find_ffmpeg().map_err(|err| CaptureError::Encode {
         err,
         output: opts.output.clone(),
@@ -803,6 +811,31 @@ mod tests {
         );
         assert_eq!(preset_for("auto", "h264_nvenc", Some("veryfast")), None);
         assert_eq!(preset_for("auto", "h264_nvenc", None), None);
+    }
+
+    #[test]
+    fn split_with_audio_is_refused_by_the_library_too() {
+        let opts = RecordOptions {
+            hwnd: 0,
+            fps: 30,
+            crf: 20,
+            codec: "libx264".into(),
+            output: PathBuf::from("x.mp4"),
+            duration: None,
+            keep_alive: false,
+            border: false,
+            audio: true,
+            pid: 0,
+            backend: Default::default(),
+            vfr: false,
+            preset: None,
+            fragment: true,
+            scale: 1.0,
+            cursor: true,
+            split: Some(Duration::from_secs(60)),
+        };
+        let err = record(opts, Arc::new(AtomicBool::new(false))).unwrap_err();
+        assert!(matches!(err, CaptureError::InvalidOptions(_)), "{err}");
     }
 
     #[test]

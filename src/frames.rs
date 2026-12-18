@@ -43,6 +43,7 @@ pub struct BlackDetector {
 }
 
 impl BlackDetector {
+    /// `threshold_frames == 0` behaves like 1: the first black frame of a run fires.
     pub fn new(threshold_frames: u32) -> Self {
         Self {
             threshold_frames,
@@ -91,6 +92,7 @@ impl Pacer {
     /// Number of ADDITIONAL frames due by `elapsed` since the start of recording.
     /// The cumulative target is `floor(elapsed_secs * fps)`; it never goes below
     /// what was already emitted, so an `elapsed` that goes backwards returns 0.
+    /// Integer nanosecond math (no float drift); `fps == 0` never emits a frame.
     pub fn frames_due(&mut self, elapsed: Duration) -> u32 {
         let target = (elapsed.as_nanos() * self.fps as u128 / 1_000_000_000) as u64;
         if target <= self.emitted {

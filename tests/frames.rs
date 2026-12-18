@@ -170,3 +170,41 @@ fn pacer_never_goes_backwards() {
     // Going back must not have emitted anything extra; catching up later is exact.
     assert_eq!(pacer.frames_due(Duration::from_secs(2)), 30);
 }
+
+#[test]
+fn pacer_integer_math_has_no_float_drift() {
+    // 0.1 s at 10 fps is exactly one frame (a float `0.1 * 10.0` could floor to 0).
+    let mut p = Pacer::new(10);
+    assert_eq!(p.frames_due(Duration::from_millis(100)), 1);
+    let mut p = Pacer::new(30);
+    assert_eq!(p.frames_due(Duration::from_secs(1)), 30);
+    // Many small steps add up to exactly the cumulative target.
+    let mut p = Pacer::new(30);
+    let total: u32 = (1..=300)
+        .map(|i| p.frames_due(Duration::from_millis(i * 10)))
+        .sum();
+    assert_eq!(total, 90, "3 s at 30 fps");
+    // Just below a frame boundary is not yet a frame.
+    let mut p = Pacer::new(10);
+    assert_eq!(p.frames_due(Duration::from_nanos(99_999_999)), 0);
+}
+
+#[test]
+fn pacer_with_zero_fps_never_emits() {
+    let mut p = Pacer::new(0);
+    assert_eq!(p.frames_due(Duration::from_secs(10)), 0);
+    assert_eq!(p.frames_due(Duration::from_secs(3600)), 0);
+}
+
+#[test]
+fn black_detector_zero_threshold_acts_like_one() {
+    let black = solid(2, 2, [0, 0, 0, 255]);
+    let bright = solid(2, 2, [9, 9, 9, 255]);
+    let mut det = BlackDetector::new(0);
+    assert!(!det.push(&bright), "a non-black frame never fires");
+    assert!(det.push(&black), "fires on the first black frame");
+    assert!(!det.push(&black), "once per run");
+    assert!(!det.push(&[]), "an empty frame is not black");
+    assert!(!det.push(&bright));
+    assert!(det.push(&black), "a new run fires again");
+}

@@ -739,6 +739,7 @@ fn stop_flag_finalises_file() {
             fragment: true,
             scale: 1.0,
             cursor: true,
+            split: None,
         },
         stop,
     )
@@ -1332,6 +1333,7 @@ fn audio_for_missing_process_keeps_video() {
             fragment: true,
             scale: 1.0,
             cursor: true,
+            split: None,
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -1382,6 +1384,7 @@ fn stop_flag_with_audio_finalises_file() {
             fragment: true,
             scale: 1.0,
             cursor: true,
+            split: None,
         },
         stop,
     )
@@ -1544,6 +1547,7 @@ fn record_in_process(win: &TestWindow, out: &Path, secs: u64, audio: bool) -> Re
             fragment: true,
             scale: 1.0,
             cursor: true,
+            split: None,
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -2010,4 +2014,57 @@ fn cursor_is_drawn_in_dxgi_mode() {
 #[ignore = "moves the real mouse pointer"]
 fn cursor_is_drawn_in_wgc_mode() {
     cursor_shows_up_in("wgc");
+}
+
+fn split_run(name: &str, extra: &[&str]) -> (Vec<std::path::PathBuf>, String) {
+    let win = TestWindow::new(name);
+    let dir = std::env::temp_dir().join(format!("wincap-split-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = dir.join("rec.mp4");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+    cmd.args(["record", &win.title, "-d", "8", "--split", "5s"])
+        .args(extra)
+        .arg("-o")
+        .arg(&base);
+    let (ok, stdout, stderr) = spawn(cmd).finish(Duration::from_secs(40));
+    assert!(ok, "{stdout}\n{stderr}");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    (files, stdout)
+}
+
+#[test]
+fn split_writes_numbered_files_that_add_up_to_the_whole_recording() {
+    let t = tools_or_skip!();
+    let (files, stdout) = split_run("splitcfr", &[]);
+    let names: Vec<_> = files
+        .iter()
+        .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["rec-001.mp4", "rec-002.mp4"], "{stdout}");
+    assert!(stdout.contains("Новый файл"), "{stdout}");
+    let (a, b) = (probe(&t, &files[0]), probe(&t, &files[1]));
+    assert_near(a.duration, 5.0, 0.4, "first piece");
+    assert_near(b.duration, 3.0, 0.5, "second piece");
+    // Nothing is lost at the seam: about 8 s at 30 fps in total.
+    assert_near(f64::from(a.frames + b.frames), 240.0, 4.0, "frames");
+    assert_decodes_cleanly(&t, &files[0]);
+    assert_decodes_cleanly(&t, &files[1]);
+    let _ = std::fs::remove_dir_all(files[0].parent().unwrap());
+}
+
+#[test]
+fn split_works_with_vfr_and_each_piece_keeps_its_own_length() {
+    let t = tools_or_skip!();
+    let (files, stdout) = split_run("splitvfr", &["--vfr"]);
+    assert_eq!(files.len(), 2, "{stdout}");
+    let (a, b) = (probe(&t, &files[0]), probe(&t, &files[1]));
+    assert_near(a.duration, 5.0, 0.6, "first piece");
+    assert_near(b.duration, 3.0, 0.7, "second piece");
+    assert!(a.frames >= 2 && b.frames >= 2, "{a:?} {b:?}");
+    let _ = std::fs::remove_dir_all(files[0].parent().unwrap());
 }

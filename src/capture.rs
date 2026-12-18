@@ -9,7 +9,7 @@
 //! явно: проверяет `Encoder::finish`, снимает защиту, затем `AudioSession::finish` склеивает.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -87,6 +87,18 @@ pub struct RecordOptions {
     pub scale: f64,
     /// Рисовать курсор мыши в записи (`--no-cursor` выключает).
     pub cursor: bool,
+    /// Резать запись на файлы по столько времени (`--split`); `None` — один файл.
+    pub split: Option<Duration>,
+}
+
+/// Имя файла `index`-го куска (с 1): `видео.mp4` → `видео-001.mp4`.
+pub fn segment_path(base: &Path, index: u32) -> PathBuf {
+    let stem = base.file_stem().unwrap_or_default().to_string_lossy();
+    let name = match base.extension() {
+        Some(ext) => format!("{stem}-{index:03}.{}", ext.to_string_lossy()),
+        None => format!("{stem}-{index:03}"),
+    };
+    base.with_file_name(name)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +111,8 @@ pub struct RecordSummary {
     /// Где лежит записанное видео: `output`, а с `--audio` — временный файл, если переименовать
     /// его в `output` не удалось.
     pub video: PathBuf,
+    /// Файлы записи по порядку при `--split`; пусто, если запись одним файлом.
+    pub segments: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -522,7 +536,11 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
             .clone()
             .or_else(|| default_preset(&codec).map(String::from)),
         fragmented: opts.fragment && supports_fragmented(&video_target),
-        output: video_target,
+        output: if opts.split.is_some() {
+            segment_path(&video_target, 1)
+        } else {
+            video_target
+        },
         vfr: opts.vfr,
         scale: opts.scale,
     };
@@ -531,6 +549,14 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         output: opts.output.clone(),
     };
     let mut encoder = Encoder::start(&ffmpeg, &enc_opts).map_err(encode_err)?;
+    // `--split`: файлы записи по порядку; кадры текущего куска и время его начала.
+    let mut segments: Vec<PathBuf> = if opts.split.is_some() {
+        vec![enc_opts.output.clone()]
+    } else {
+        Vec::new()
+    };
+    let mut seg_frames = 0u64;
+    let mut seg_started = Instant::now();
     if let Some(a) = audio.as_mut() {
         a.video_started();
     }
@@ -599,7 +625,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
             }
             for _ in 0..due {
                 // С `--vfr` неизменившийся кадр не пишется (первый пишется всегда).
-                if !opts.vfr || dirty || frames == 0 {
+                if !opts.vfr || dirty || seg_frames == 0 {
                     if let Err(err) = encoder.write_frame(&frame) {
                         // ffmpeg, скорее всего, умер: его код выхода объясняет больше, чем труба.
                         let err = match encoder.finish() {
@@ -609,6 +635,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
                         return Err(encode_err(err));
                     }
                     frames += 1;
+                    seg_frames += 1;
                     if opts.vfr {
                         dirty = false;
                         last_written.clone_from(&frame);
@@ -628,6 +655,33 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         }
         if let Some(r) = reason {
             break r;
+        }
+        // Пора начинать следующий файл: новый ffmpeg стартует до закрытия старого, так что ни
+        // один такт не пропадает.
+        if let Some(limit) = opts.split
+            && seg_frames > 0
+            && seg_started.elapsed() >= limit
+        {
+            if opts.vfr
+                && !frame.is_empty()
+                && let Err(err) = encoder.write_frame(&frame)
+            {
+                return Err(encode_err(err));
+            }
+            let next_path = segment_path(&opts.output, segments.len() as u32 + 1);
+            let next_opts = EncodeOptions {
+                output: next_path.clone(),
+                ..enc_opts.clone()
+            };
+            let next = Encoder::start(&ffmpeg, &next_opts).map_err(encode_err)?;
+            std::mem::replace(&mut encoder, next)
+                .finish()
+                .map_err(encode_err)?;
+            println!("Новый файл: «{}».", next_path.display());
+            segments.push(next_path);
+            seg_frames = 0;
+            seg_started = Instant::now();
+            dirty = true;
         }
         // Защита включена и не на паузе, а окно всё равно свёрнуто: предупредить один раз за
         // каждый такой случай.
@@ -651,7 +705,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     // С `--vfr` последний кадр пишется ещё раз в момент остановки: так его длительность
     // доходит до конца записи, а не обрывается на последнем изменении.
     if opts.vfr
-        && frames > 0
+        && seg_frames > 0
         && !frame.is_empty()
         && let Err(err) = encoder.write_frame(&frame)
     {
@@ -700,6 +754,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         black_warning,
         audio,
         video,
+        segments,
     })
 }
 
@@ -712,6 +767,18 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
     const REAL: (u32, u32) = (800, 600);
     const TINY: (u32, u32) = (160, 28);
+
+    #[test]
+    fn segment_names_insert_the_number_before_the_extension() {
+        let p = |s: &str, i| segment_path(Path::new(s), i);
+        assert_eq!(p("a.mp4", 1), Path::new("a-001.mp4"));
+        assert_eq!(
+            p("dir/запись.v2.mkv", 12),
+            Path::new("dir/запись.v2-012.mkv")
+        );
+        assert_eq!(p("noext", 3), Path::new("noext-003"));
+        assert_eq!(p("a.mp4", 1000), Path::new("a-1000.mp4"));
+    }
 
     #[test]
     fn gate_takes_the_first_real_frame() {

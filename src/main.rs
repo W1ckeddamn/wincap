@@ -97,6 +97,10 @@ enum Cmd {
         /// Не рисовать курсор мыши в записи
         #[arg(long)]
         no_cursor: bool,
+        /// Резать запись на файлы по столько времени: 30m, 1h, 1h30m, 90s или число секунд
+        /// (не меньше 5 с). Файлы получат номера: видео-001.mp4, видео-002.mp4. Пока без --audio
+        #[arg(long, value_name = "ВРЕМЯ", value_parser = parse_span)]
+        split: Option<Duration>,
     },
     /// Проверить окружение без записи: ffmpeg, захват окон, рамку, кодек и звук
     Doctor {
@@ -146,6 +150,56 @@ fn parse_scale(s: &str) -> Result<f64, String> {
         return Err("масштаб должен быть от 0.1 до 1 (например, 0.5)".into());
     }
     Ok(v)
+}
+
+/// Нижняя граница `--split`: короче файлы — это уже поток крошечных файлов.
+const MIN_SPLIT: Duration = Duration::from_secs(5);
+
+/// Промежуток времени: `90`, `90s`, `30m`, `2h`, `1h30m`, `1h30m15s`; число без единицы — секунды.
+fn parse_span(s: &str) -> Result<Duration, String> {
+    let bad = || format!("«{s}» — не время (примеры: 30m, 1h, 1h30m, 90s, 600)");
+    let text = s.trim().to_lowercase();
+    if text.is_empty() {
+        return Err(bad());
+    }
+    let total = if let Ok(secs) = text.parse::<u64>() {
+        secs
+    } else {
+        let (mut total, mut digits) = (0u64, String::new());
+        let mut last_unit = u64::MAX;
+        for ch in text.chars() {
+            if ch.is_ascii_digit() {
+                digits.push(ch);
+                continue;
+            }
+            let unit = match ch {
+                'h' => 3600,
+                'm' => 60,
+                's' => 1,
+                _ => return Err(bad()),
+            };
+            // Единицы идут по убыванию и не повторяются: «30m1h» и «1h1h» — ошибка.
+            if digits.is_empty() || unit >= last_unit {
+                return Err(bad());
+            }
+            let n: u64 = digits.parse().map_err(|_| bad())?;
+            total = n
+                .checked_mul(unit)
+                .and_then(|v| total.checked_add(v))
+                .ok_or_else(bad)?;
+            digits.clear();
+            last_unit = unit;
+        }
+        if !digits.is_empty() {
+            return Err(bad());
+        }
+        total
+    };
+    let d = Duration::from_secs(total);
+    if d < MIN_SPLIT {
+        return Err(format!("не меньше {} с", MIN_SPLIT.as_secs()));
+    }
+    Ok(d)
 }
 
 /// Положительное конечное число секунд, можно дробное.
@@ -205,6 +259,7 @@ fn main() -> ExitCode {
             scale,
             wait,
             no_cursor,
+            split,
         } => run_record(RecordArgs {
             window,
             output: output.unwrap_or_else(default_output),
@@ -222,6 +277,7 @@ fn main() -> ExitCode {
             scale,
             wait,
             cursor: !no_cursor,
+            split,
         }),
         Cmd::Doctor { codec, json } => run_doctor(&codec, json),
     }
@@ -328,12 +384,20 @@ struct RecordArgs {
     scale: f64,
     wait: Option<Duration>,
     cursor: bool,
+    split: Option<Duration>,
 }
 
 /// Код выхода: 0, если записан хотя бы один кадр (в том числе когда окно закрылось посреди
 /// записи); 1 при любой ошибке и когда файл не записан (в том числе Ctrl+C до первого кадра).
 /// Повторный Ctrl+C во время остановки завершает процесс сразу с кодом 130.
 fn run_record(a: RecordArgs) -> ExitCode {
+    if a.split.is_some() && a.audio {
+        eprintln!(
+            "Ошибка: --split пока нельзя сочетать с --audio: звук пишется одним файлом и \
+             склеивается с видео целиком."
+        );
+        return ExitCode::from(1);
+    }
     // До всего остального: иначе видео и звук склеились бы не в тот контейнер, что в имени.
     if a.audio
         && let Err(e) = check_audio_container(&a.output)
@@ -423,10 +487,22 @@ fn run_record(a: RecordArgs) -> ExitCode {
         fragment: a.fragment,
         scale: a.scale,
         cursor: a.cursor,
+        split: a.split,
     };
     match record(opts, stop) {
         Ok(s) => {
             let sound = audio_suffix(s.audio);
+            if let (Some(first), Some(last)) = (s.segments.first(), s.segments.last()) {
+                println!(
+                    "Готово: {} кадров, {:.1} с, файлов: {} («{}» … «{}»){sound}.",
+                    s.frames,
+                    s.seconds,
+                    s.segments.len(),
+                    first.display(),
+                    last.display()
+                );
+                return ExitCode::SUCCESS;
+            }
             if s.video != a.output {
                 // Видео не удалось переименовать в -o: это не успех, путь — настоящий.
                 println!(
@@ -489,7 +565,8 @@ fn second_ctrl_c_message(output: &std::path::Path, audio: bool) -> String {
 mod tests {
     use super::{
         AudioOutcome, WindowInfo, audio_suffix, default_output, list_line, parse_crf,
-        parse_duration, parse_fps, parse_scale, second_ctrl_c_message, timestamped_name,
+        parse_duration, parse_fps, parse_scale, parse_span, second_ctrl_c_message,
+        timestamped_name,
     };
     use std::path::Path;
 
@@ -533,6 +610,37 @@ mod tests {
         assert_eq!(parse_crf("0"), Ok(0));
         assert_eq!(parse_crf("51"), Ok(51));
         assert!(parse_crf("52").unwrap_err().contains("от 0 до 51"));
+    }
+
+    #[test]
+    fn span_accepts_units_in_descending_order() {
+        let secs = |s: &str| parse_span(s).unwrap().as_secs();
+        assert_eq!(secs("600"), 600);
+        assert_eq!(secs("90s"), 90);
+        assert_eq!(secs("30m"), 1800);
+        assert_eq!(secs("2h"), 7200);
+        assert_eq!(secs("1h30m"), 5400);
+        assert_eq!(secs("1h30m15s"), 5415);
+        assert_eq!(secs(" 10M "), 600);
+    }
+
+    #[test]
+    fn span_rejects_nonsense_and_too_short() {
+        for bad in [
+            "",
+            "m",
+            "abc",
+            "1x",
+            "30m1h",
+            "1h1h",
+            "1.5h",
+            "-5m",
+            "99999999999999999999h",
+        ] {
+            assert!(parse_span(bad).is_err(), "{bad}");
+        }
+        assert!(parse_span("4").unwrap_err().contains("не меньше"));
+        assert!(parse_span("5").is_ok());
     }
 
     #[test]

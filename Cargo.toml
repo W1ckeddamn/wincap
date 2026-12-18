@@ -8,8 +8,10 @@ license = "MIT"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = "3.5.4"
 sysinfo = "0.40.5"
 windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-capture = "2.0.1"
 
 [lib]
 name = "wincap"
@@ -18,3 +20,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "wincap"
 path = "src/main.rs"
+
+[dev-dependencies]
+windows = { version = "0.101.0", features = ["Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader"] }

@@ -1,3 +1,4 @@
+pub mod capture;
 pub mod encode;
 pub mod frames;
 pub mod keepalive;

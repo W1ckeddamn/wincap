@@ -27,7 +27,10 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
+    MonitorFromWindow,
+};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
 use windows::core::Interface;
 
@@ -335,6 +338,14 @@ impl Drop for DxgiSource {
 fn monitor_of(hwnd: HWND) -> isize {
     // SAFETY: запрос по handle; устаревший handle даёт ближайший монитор.
     unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize
+}
+
+/// Проверка для `doctor`: открывается ли дублирование основного монитора (может быть
+/// недоступно, например, в удалённом сеансе без GPU или на экране блокировки).
+pub(crate) fn probe_primary() -> Result<(), String> {
+    // SAFETY: запрос по точке, без разыменования указателей.
+    let monitor = unsafe { MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY) };
+    Duplication::open(monitor.0 as isize).map(|_| ())
 }
 
 /// Запускает дублирование монитора окна `hwnd`. Ошибка открытия (нет доступа, повёрнутый

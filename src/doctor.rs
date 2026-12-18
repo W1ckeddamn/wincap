@@ -408,11 +408,35 @@ pub fn windows_build() -> Option<u32> {
     status.is_ok().then_some(info.dwBuildNumber)
 }
 
+/// Desktop Duplication (`--capture dxgi`): результат открытия дублирования основного монитора.
+/// Не критично, поэтому проблема — предупреждение: режим по умолчанию (`wgc`) от него не зависит.
+pub fn check_dxgi(opened: Result<(), String>) -> Check {
+    let name = "захват монитора (--capture dxgi)";
+    match opened {
+        Ok(()) => Check {
+            name,
+            status: Status::Ok,
+            detail: "доступен".into(),
+            hint: None,
+        },
+        Err(e) => Check {
+            name,
+            status: Status::Warn,
+            detail: format!("недоступен: {e}"),
+            hint: Some(
+                "режим dxgi не заработает (так бывает в удалённом сеансе или на экране \
+                 блокировки); используйте --capture wgc или gdi"
+                    .into(),
+            ),
+        },
+    }
+}
+
 fn wgc_supported() -> Result<bool, String> {
     ::windows::Graphics::Capture::GraphicsCaptureSession::IsSupported().map_err(|e| e.to_string())
 }
 
-/// Все проверки по порядку: ffmpeg, WGC, рамка, кодек, звук.
+/// Все проверки по порядку: ffmpeg, WGC, dxgi, рамка, кодек, звук.
 pub fn run(codec: &str) -> Vec<Check> {
     let found = locate_ffmpeg();
     let version = found.as_ref().ok().and_then(|(path, _)| {
@@ -429,6 +453,7 @@ pub fn run(codec: &str) -> Vec<Check> {
     vec![
         check_ffmpeg(&found, version.as_deref()),
         check_wgc(wgc_supported()),
+        check_dxgi(crate::backend_dxgi::probe_primary()),
         check_border(build),
         check_codec(codec, probe.as_ref()),
         check_audio(build),
@@ -438,6 +463,16 @@ pub fn run(codec: &str) -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dxgi_check_is_a_warning_not_a_failure() {
+        let ok = check_dxgi(Ok(()));
+        assert_eq!(ok.status, Status::Ok);
+        let bad = check_dxgi(Err("нет доступа".into()));
+        assert_eq!(bad.status, Status::Warn);
+        assert!(bad.detail.contains("нет доступа"));
+        assert!(bad.hint.as_deref().unwrap().contains("--capture wgc"));
+    }
 
     fn check(status: Status) -> Check {
         Check {

@@ -11,18 +11,30 @@ const BLACK_PIXEL: [u8; 4] = [0, 0, 0, 255];
 /// or its buffer is shorter than `sw * sh * 4`, returns a black `dw x dh` frame.
 /// When sizes already match, returns a copy of the source.
 pub fn fit_frame(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    fit_frame_into(src, sw, sh, dw, dh, &mut out);
+    out
+}
+
+/// То же, что [`fit_frame`], но результат пишется в `out`: его память переиспользуется, так что
+/// на каждый кадр (4K — это 33 МБ) не выделяется новый буфер.
+pub fn fit_frame_into(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, out: &mut Vec<u8>) {
+    out.clear();
     if dw == 0 || dh == 0 {
-        return Vec::new();
+        return;
     }
     let need = sw as usize * sh as usize * 4;
     if sw == 0 || sh == 0 || src.len() < need {
-        return BLACK_PIXEL.repeat(dw as usize * dh as usize);
+        for _ in 0..dw as usize * dh as usize {
+            out.extend_from_slice(&BLACK_PIXEL);
+        }
+        return;
     }
     if sw == dw && sh == dh {
-        return src[..need].to_vec();
+        out.extend_from_slice(&src[..need]);
+        return;
     }
-
-    let mut out = Vec::with_capacity(dw as usize * dh as usize * 4);
+    out.reserve(dw as usize * dh as usize * 4);
     for y in 0..dh as u64 {
         let sy = (y * sh as u64 / dh as u64) as usize;
         for x in 0..dw as u64 {
@@ -31,7 +43,6 @@ pub fn fit_frame(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
             out.extend_from_slice(&src[i..i + 4]);
         }
     }
-    out
 }
 
 /// Detects runs of fully black frames.

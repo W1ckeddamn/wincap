@@ -26,7 +26,7 @@ use crate::encode::{
     CODEC_AUTO, EncodeError, EncodeOptions, Encoder, default_preset, find_ffmpeg, output_size,
     supports_fragmented,
 };
-use crate::frames::{BlackDetector, Pacer, fit_frame};
+use crate::frames::{BlackDetector, Pacer, fit_frame_into};
 use crate::keepalive::KeepAlive;
 use crate::mux::mux;
 use crate::process_identity::ProcessIdentity;
@@ -570,7 +570,14 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
                 if latest.seq != frame_seq {
                     frame_seq = latest.seq;
                     frame_real = frame_is_real(latest.data.len(), latest.width, latest.height);
-                    frame = fit_frame(&latest.data, latest.width, latest.height, width, height);
+                    fit_frame_into(
+                        &latest.data,
+                        latest.width,
+                        latest.height,
+                        width,
+                        height,
+                        &mut frame,
+                    );
                     if opts.vfr {
                         dirty = frame != last_written;
                     }

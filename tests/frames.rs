@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use wincap::frames::{BlackDetector, Pacer, fit_frame};
+use wincap::frames::{BlackDetector, Pacer, fit_frame, fit_frame_into};
 
 /// Build a BGRA frame of `w x h` where every pixel is `[b, g, r, a]`.
 fn solid(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
@@ -207,4 +207,34 @@ fn black_detector_zero_threshold_acts_like_one() {
     assert!(!det.push(&[]), "an empty frame is not black");
     assert!(!det.push(&bright));
     assert!(det.push(&black), "a new run fires again");
+}
+
+#[test]
+fn fit_frame_into_matches_fit_frame_and_overwrites_old_content() {
+    let cases: [(&[u8], u32, u32, u32, u32); 4] = [
+        (&[1, 2, 3, 4, 5, 6, 7, 8], 2, 1, 2, 1),
+        (&[1, 2, 3, 4, 5, 6, 7, 8], 2, 1, 1, 1),
+        (&[1, 2, 3, 4], 1, 1, 3, 2),
+        (&[], 0, 0, 2, 2),
+    ];
+    // Start with a dirty, oversized buffer: nothing of it may leak into the result.
+    let mut out = vec![0xEE; 1000];
+    for (src, sw, sh, dw, dh) in cases {
+        fit_frame_into(src, sw, sh, dw, dh, &mut out);
+        assert_eq!(out, fit_frame(src, sw, sh, dw, dh));
+    }
+    fit_frame_into(&[1, 2, 3, 4], 1, 1, 0, 5, &mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn fit_frame_into_reuses_the_allocation() {
+    let src = vec![7u8; 64 * 64 * 4];
+    let mut out = Vec::new();
+    fit_frame_into(&src, 64, 64, 64, 64, &mut out);
+    let ptr = out.as_ptr();
+    for _ in 0..5 {
+        fit_frame_into(&src, 64, 64, 64, 64, &mut out);
+    }
+    assert_eq!(out.as_ptr(), ptr, "same-size frames must not reallocate");
 }

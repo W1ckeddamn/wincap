@@ -457,7 +457,10 @@ impl Recording {
             }
             if started.elapsed() > max {
                 let _ = self.child.kill();
-                panic!("wincap did not exit within {max:?}; stdout:\n{}", self.stdout);
+                panic!(
+                    "wincap did not exit within {max:?}; stdout:\n{}",
+                    self.stdout
+                );
             }
             thread::sleep(Duration::from_millis(20));
         };
@@ -535,7 +538,11 @@ fn records_window_for_duration() {
     let p = probe(&t, &file);
     assert!(p.width >= 100 && p.height >= 100, "{p:?}");
     assert_eq!((p.width % 2, p.height % 2), (0, 0));
-    assert_eq!(started_size(&start_line), (p.width, p.height), "{start_line}");
+    assert_eq!(
+        started_size(&start_line),
+        (p.width, p.height),
+        "{start_line}"
+    );
     assert_near(p.duration, 4.0, 0.5, "duration");
     assert_near(f64::from(p.frames), 120.0, 3.0, "frames");
     assert_decodes_cleanly(&t, &file);
@@ -595,9 +602,15 @@ fn minimized_at_start_is_restored_and_recorded_at_real_size() {
     assert!(list.contains("[свёрнуто]"), "{list}");
     let (lw, lh) = list
         .split_whitespace()
-        .find_map(|w| w.split_once('x').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))))
+        .find_map(|w| {
+            w.split_once('x')
+                .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
+        })
         .expect("size in list");
-    assert!(lw >= reference.width && lh >= reference.height, "{lw}x{lh} vs {reference:?}");
+    assert!(
+        lw >= reference.width && lh >= reference.height,
+        "{lw}x{lh} vs {reference:?}"
+    );
     let file = out_path("startmin");
     let (ok, stdout, _) = spawn_record(&win.title, &file, "2").finish(Duration::from_secs(20));
     assert!(ok);
@@ -803,7 +816,10 @@ fn no_keep_alive_minimized_at_start_waits_for_restore() {
     rec.wait_line("жду, пока окно развернут", Duration::from_secs(15));
     // Longer than the 5 s first-frame timeout: a minimized window is waited for without limit.
     thread::sleep(Duration::from_secs(6));
-    assert!(rec.running(), "must keep waiting while the window is minimized");
+    assert!(
+        rec.running(),
+        "must keep waiting while the window is minimized"
+    );
     assert!(win.iconic(), "--no-keep-alive must not restore the window");
 
     win.restore();
@@ -846,7 +862,10 @@ fn ctrl_c_before_first_frame_stops_without_file() {
     eprintln!("exited {:?} after Ctrl+Break", sent.elapsed());
     assert_eq!(code, Some(1), "no file written: exit code 1");
     assert!(stdout.contains("Остановлено до первого кадра"), "{stdout}");
-    assert!(!stderr.contains("ни одного кадра"), "not a NoFrames error: {stderr}");
+    assert!(
+        !stderr.contains("ни одного кадра"),
+        "not a NoFrames error: {stderr}"
+    );
     assert!(!file.exists());
 }
 
@@ -856,11 +875,22 @@ fn bad_codec_shows_ffmpeg_message() {
     let win = TestWindow::new("badcodec");
     let file = out_path("badcodec");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
-    cmd.args(["record", &win.title, "-d", "2", "--codec", "wincap_no_such_codec", "-o"])
-        .arg(&*file);
+    cmd.args([
+        "record",
+        &win.title,
+        "-d",
+        "2",
+        "--codec",
+        "wincap_no_such_codec",
+        "-o",
+    ])
+    .arg(&*file);
     let (ok, _, stderr) = spawn(cmd).finish(Duration::from_secs(15));
     assert!(!ok);
-    assert!(stderr.contains("ffmpeg: "), "ffmpeg's own message is shown: {stderr}");
+    assert!(
+        stderr.contains("ffmpeg: "),
+        "ffmpeg's own message is shown: {stderr}"
+    );
     assert!(stderr.contains("wincap_no_such_codec"), "{stderr}");
     assert!(stderr.contains("--codec"), "hint names --codec: {stderr}");
 }

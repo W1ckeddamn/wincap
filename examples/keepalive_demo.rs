@@ -29,7 +29,11 @@ fn main() {
     };
     println!(
         "защита включена для {hwnd} на {secs} с; Ctrl+Alt+P — пауза{}",
-        if ka.hotkey_registered() { "" } else { " (недоступна: клавиша занята)" }
+        if ka.hotkey_registered() {
+            ""
+        } else {
+            " (недоступна: клавиша занята)"
+        }
     );
     let end = Instant::now() + Duration::from_secs(secs);
     let mut last = ka.is_paused();
@@ -37,7 +41,14 @@ fn main() {
         std::thread::sleep(Duration::from_millis(200));
         if ka.is_paused() != last {
             last = ka.is_paused();
-            println!("{}", if last { "пауза" } else { "возобновлено" });
+            println!(
+                "{}",
+                if last {
+                    "пауза"
+                } else {
+                    "возобновлено"
+                }
+            );
         }
     }
 }

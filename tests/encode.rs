@@ -125,7 +125,10 @@ fn drop_without_finish_finalizes_file() {
     let bytes = std::fs::read(&o.output).expect("file");
     let _ = std::fs::remove_file(&o.output);
     assert!(has_atom(&bytes, b"ftyp"), "no ftyp");
-    assert!(has_atom(&bytes, b"moov"), "no moov: the MP4 was not finalised");
+    assert!(
+        has_atom(&bytes, b"moov"),
+        "no moov: the MP4 was not finalised"
+    );
 }
 
 /// Top-level MP4 box of type `kind` (walks the box headers: size + type).
@@ -153,7 +156,9 @@ fn has_atom(bytes: &[u8], kind: &[u8; 4]) -> bool {
 
 #[test]
 fn spawn_failure_has_its_own_message() {
-    let missing = std::env::temp_dir().join("wincap_no_such_dir").join("ffmpeg.exe");
+    let missing = std::env::temp_dir()
+        .join("wincap_no_such_dir")
+        .join("ffmpeg.exe");
     let err = match Encoder::start(&missing, &opts(64, 64)) {
         Err(e) => e,
         Ok(_) => panic!("spawn of a missing exe must fail"),

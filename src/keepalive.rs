@@ -34,8 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, GetWindowThreadProcessId, HWND_BOTTOM,
     IsIconic, IsWindow, KillTimer, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
     PostThreadMessageW, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_HOTKEY,
-    WM_QUIT, WM_TIMER,
+    SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_HOTKEY, WM_QUIT,
+    WM_TIMER,
 };
 
 const HOTKEY_ID: i32 = 0x7C01;
@@ -283,8 +283,7 @@ fn handle_retry_tick(state: &mut LoopState, timer: usize) {
     let hwnd = HWND(state.hwnd as *mut _);
     // SAFETY: проверка handle ничего не разыменовывает.
     let gone = !unsafe { IsWindow(Some(hwnd)) }.as_bool();
-    if gone || state.paused.load(Ordering::SeqCst) || restore(hwnd) || Instant::now() >= deadline
-    {
+    if gone || state.paused.load(Ordering::SeqCst) || restore(hwnd) || Instant::now() >= deadline {
         cancel_retry(state);
     }
 }

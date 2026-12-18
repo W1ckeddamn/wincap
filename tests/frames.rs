@@ -34,7 +34,10 @@ fn px(x: u32, y: u32) -> [u8; 4] {
 }
 
 fn grid(w: u32, h: u32) -> Vec<u8> {
-    (0..h).flat_map(|y| (0..w).map(move |x| px(x, y))).flatten().collect()
+    (0..h)
+        .flat_map(|y| (0..w).map(move |x| px(x, y)))
+        .flatten()
+        .collect()
 }
 
 fn at(frame: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
@@ -85,7 +88,12 @@ fn fit_non_uniform_2d() {
 fn fit_zero_source_gives_black_frame() {
     let out = fit_frame(&[], 0, 0, 5, 3);
     assert_eq!(out.len(), 5 * 3 * 4);
-    assert!(out.as_chunks::<4>().0.iter().all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0));
+    assert!(
+        out.as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
+    );
 }
 
 #[test]
@@ -93,7 +101,12 @@ fn fit_short_buffer_gives_black_frame_without_panic() {
     // Claims 2x2 but holds only one pixel.
     let out = fit_frame(&[9, 9, 9, 9], 2, 2, 4, 4);
     assert_eq!(out.len(), 4 * 4 * 4);
-    assert!(out.as_chunks::<4>().0.iter().all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0));
+    assert!(
+        out.as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
+    );
 }
 
 #[test]

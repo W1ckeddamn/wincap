@@ -70,7 +70,10 @@ impl BlackDetector {
 
 fn is_black(bgra: &[u8]) -> bool {
     let (pixels, _) = bgra.as_chunks::<4>();
-    !pixels.is_empty() && pixels.iter().all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
+    !pixels.is_empty()
+        && pixels
+            .iter()
+            .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
 }
 
 /// Decides how many frames are due so that video duration tracks wall-clock time.

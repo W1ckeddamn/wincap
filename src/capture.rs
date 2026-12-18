@@ -367,9 +367,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     // Поток захвата завершился, а окно живо. Закрытие окна тоже завершает поток, поэтому
     // сначала даём окну немного времени исчезнуть.
     let capture_failed = |capture: &CaptureGuard| {
-        capture.finished()
-            && !window_gone()
-            && !wait_for(CAPTURE_EXIT_GRACE, window_gone)
+        capture.finished() && !window_gone() && !wait_for(CAPTURE_EXIT_GRACE, window_gone)
     };
 
     // Размер видео фиксируется по первому кадру не меньше 2x2, пришедшему, пока окно НЕ

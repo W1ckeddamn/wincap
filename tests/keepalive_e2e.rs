@@ -67,7 +67,11 @@ impl TestWindow {
             let _ = DestroyWindow(hwnd);
         });
         let (hwnd, thread_id) = rx.recv().unwrap();
-        TestWindow { hwnd, thread_id, thread: Some(thread) }
+        TestWindow {
+            hwnd,
+            thread_id,
+            thread: Some(thread),
+        }
     }
 
     fn h(&self) -> HWND {
@@ -170,10 +174,16 @@ fn foreground() -> isize {
 fn minimize_is_reverted_paused_is_left_alone_and_drop_stops_it() {
     let win = TestWindow::new();
     let fg_before = foreground();
-    assert_ne!(fg_before, win.hwnd, "test window must not start as foreground");
+    assert_ne!(
+        fg_before, win.hwnd,
+        "test window must not start as foreground"
+    );
 
     let ka = KeepAlive::start(win.hwnd).expect("start");
-    assert!(KeepAlive::start(win.hwnd).is_err(), "second instance for same hwnd is refused");
+    assert!(
+        KeepAlive::start(win.hwnd).is_err(),
+        "second instance for same hwnd is refused"
+    );
 
     // 1. active: minimize is reverted, focus untouched
     win.minimize();
@@ -197,7 +207,10 @@ fn minimize_is_reverted_paused_is_left_alone_and_drop_stops_it() {
     // restore_now brings back a minimized window
     assert!(KeepAlive::restore_now(win.hwnd));
     assert!(wait_until(|| !win.iconic()));
-    assert!(!KeepAlive::restore_now(win.hwnd), "not minimized: nothing to do");
+    assert!(
+        !KeepAlive::restore_now(win.hwnd),
+        "not minimized: nothing to do"
+    );
 
     // 4. after drop minimize sticks
     drop(ka);

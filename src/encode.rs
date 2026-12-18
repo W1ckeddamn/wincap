@@ -26,8 +26,14 @@ pub enum EncodeError {
     /// `WINCAP_FFMPEG` задана, но по этому пути нет файла.
     FfmpegEnvMissing(PathBuf),
     /// ffmpeg найден, но не запустился.
-    Spawn { ffmpeg: PathBuf, err: io::Error },
-    BadFrameSize { expected: usize, got: usize },
+    Spawn {
+        ffmpeg: PathBuf,
+        err: io::Error,
+    },
+    BadFrameSize {
+        expected: usize,
+        got: usize,
+    },
     Pipe(io::Error),
     FfmpegFailed(i32),
 }
@@ -45,7 +51,11 @@ impl fmt::Display for EncodeError {
                 path.display()
             ),
             EncodeError::Spawn { ffmpeg, err } => {
-                write!(f, "не удалось запустить ffmpeg «{}»: {err}", ffmpeg.display())
+                write!(
+                    f,
+                    "не удалось запустить ffmpeg «{}»: {err}",
+                    ffmpeg.display()
+                )
             }
             EncodeError::BadFrameSize { expected, got } => write!(
                 f,

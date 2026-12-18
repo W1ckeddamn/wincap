@@ -17,6 +17,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Минимальная сборка Windows для захвата звука одного процесса (process loopback, procear).
+pub const MIN_PROCESS_AUDIO_BUILD: u32 = 20348;
+
 /// Таймаут одного чтения: поток замечает остановку не позже чем через это время.
 const READ_TIMEOUT_MS: u32 = 100;
 /// Сколько ждём завершения потока при остановке.

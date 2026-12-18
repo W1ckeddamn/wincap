@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod capture;
 pub mod capture_audio;
+pub mod doctor;
 pub mod encode;
 pub mod frames;
 pub mod keepalive;

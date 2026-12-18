@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use wincap::encode::{
-    EncodeError, EncodeOptions, Encoder, build_args, find_ffmpeg, find_ffmpeg_in,
+    EncodeError, EncodeOptions, Encoder, FfmpegSource, build_args, find_ffmpeg, find_ffmpeg_in,
+    locate_ffmpeg_in,
 };
 
 fn opts(width: u32, height: u32) -> EncodeOptions {
@@ -154,6 +155,24 @@ fn find_ffmpeg_honors_env_var() {
 
     let _ = std::fs::remove_file(&fake);
     let _ = std::fs::remove_dir_all(&exe_dir);
+}
+
+#[test]
+fn locate_ffmpeg_names_the_source() {
+    let dir = std::env::temp_dir().join("wincap_locate_source_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ff = dir.join("ffmpeg.exe");
+    std::fs::write(&ff, b"").unwrap();
+    let path = std::env::join_paths([&dir]).unwrap();
+
+    let r = locate_ffmpeg_in(Some(ff.clone().into_os_string()), Some(&dir), None).unwrap();
+    assert_eq!(r, (ff.clone(), FfmpegSource::Env));
+    let r = locate_ffmpeg_in(None, Some(&dir), Some(path.clone())).unwrap();
+    assert_eq!(r, (ff.clone(), FfmpegSource::ExeDir));
+    let r = locate_ffmpeg_in(None, None, Some(path)).unwrap();
+    assert_eq!(r, (ff, FfmpegSource::Path));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -48,6 +48,9 @@ const STUCK_ICONIC_WARNING: Duration = Duration::from_secs(1);
 const CAPTURE_EXIT_GRACE: Duration = Duration::from_millis(300);
 /// Сколько ждать, пока свёрнутое окно вернётся после `restore_now`.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Минимальная сборка Windows, где рамку захвата можно скрыть (Windows 11,
+/// `IsBorderRequired`); на более старых `record` пишет с рамкой.
+pub const MIN_BORDERLESS_BUILD: u32 = 22000;
 /// Длина серии полностью чёрных кадров для предупреждения, в секундах видео.
 const BLACK_SECONDS: u32 = 2;
 

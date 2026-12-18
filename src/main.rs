@@ -9,7 +9,8 @@ use clap::{Parser, Subcommand};
 
 use wincap::capture::{AudioOutcome, CaptureError, RecordOptions, record};
 use wincap::capture_audio::check_audio_container;
-use wincap::encode::find_ffmpeg;
+use wincap::doctor;
+use wincap::encode::{DEFAULT_CODEC, DEFAULT_CRF, DEFAULT_FPS, find_ffmpeg};
 use wincap::mux::temp_paths;
 use wincap::target::resolve_target;
 use wincap::windows::{WindowInfo, filter_windows, list_windows};
@@ -46,13 +47,13 @@ enum Cmd {
         #[arg(short, long, value_name = "СЕК", value_parser = parse_duration)]
         duration: Option<Duration>,
         /// Кадров в секунду
-        #[arg(long, default_value_t = 30, value_parser = parse_fps)]
+        #[arg(long, default_value_t = DEFAULT_FPS, value_parser = parse_fps)]
         fps: u32,
         /// Качество x264 (0 — без потерь, 51 — худшее)
-        #[arg(long, default_value_t = 20, value_parser = parse_crf)]
+        #[arg(long, default_value_t = DEFAULT_CRF, value_parser = parse_crf)]
         crf: u32,
         /// Видеокодек ffmpeg
-        #[arg(long, default_value = "libx264")]
+        #[arg(long, default_value = DEFAULT_CODEC)]
         codec: String,
         /// Не защищать окно от сворачивания
         #[arg(long)]
@@ -63,6 +64,12 @@ enum Cmd {
         /// Записать и звук приложения окна (нужна Windows 11, сборка 20348+)
         #[arg(long)]
         audio: bool,
+    },
+    /// Проверить окружение без записи: ffmpeg, захват окон, рамку, кодек и звук
+    Doctor {
+        /// Видеокодек ffmpeg, который проверить (как у record --codec)
+        #[arg(long, default_value = DEFAULT_CODEC)]
+        codec: String,
     },
 }
 
@@ -152,7 +159,30 @@ fn main() -> ExitCode {
             border,
             audio,
         }),
+        Cmd::Doctor { codec } => run_doctor(&codec),
     }
+}
+
+/// `doctor`: по строке на проверку и итог; код выхода 1, если есть хоть один FAIL.
+/// Закрытый stdout — не ошибка печати, код выхода всё равно по итогам проверок.
+fn run_doctor(codec: &str) -> ExitCode {
+    let checks = doctor::run(codec);
+    let (code, summary) = doctor::summarize(&checks);
+    let mut out = io::stdout().lock();
+    let printed = (|| {
+        for c in &checks {
+            writeln!(out, "{}", doctor::render(c))?;
+        }
+        writeln!(out, "{summary}")?;
+        out.flush()
+    })();
+    if let Err(e) = printed
+        && e.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("Ошибка: не удалось вывести результаты проверки: {e}.");
+        return ExitCode::from(1);
+    }
+    ExitCode::from(code)
 }
 
 /// Строка `list`: PID, процесс (если известен), размер, отметка свёрнутого окна, заголовок.

@@ -1,5 +1,5 @@
-//! CLI tests for `wincap record`: argument validation and early errors.
-//! They never touch a real window and do not need an installed ffmpeg.
+//! CLI tests for `wincap record` (argument validation, early errors) and `wincap doctor`.
+//! They never touch a real window; the `doctor` tests that need a real ffmpeg skip without one.
 
 use std::process::{Command, Output};
 
@@ -174,4 +174,77 @@ fn audio_refuses_a_container_that_cannot_take_the_sound() {
         .output()
         .unwrap();
     assert!(stderr(&out).contains("не найдено"), "{}", stderr(&out));
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// `doctor` tests that need a real ffmpeg; prints a clear line when it is missing.
+fn have_ffmpeg() -> bool {
+    match wincap::encode::find_ffmpeg() {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("SKIPPED: ffmpeg не найден ({e})");
+            false
+        }
+    }
+}
+
+#[test]
+fn doctor_help_mentions_codec() {
+    let out = wincap().args(["doctor", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let text = stdout(&out);
+    assert!(text.contains("--codec"), "{text}");
+    assert!(text.contains("Проверить окружение"), "{text}");
+}
+
+#[test]
+fn doctor_fails_on_unknown_codec() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let out = wincap()
+        .args(["doctor", "--codec", "definitely_not_a_codec"])
+        .output()
+        .unwrap();
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("[FAIL] кодек: definitely_not_a_codec")),
+        "{text}"
+    );
+    assert!(text.contains("Итог: есть проблемы"), "{text}");
+}
+
+#[test]
+fn doctor_passes_with_default_codec() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let out = wincap().arg("doctor").output().unwrap();
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("[ OK ] ffmpeg: "), "{text}");
+    assert!(text.contains("[ OK ] кодек: libx264"), "{text}");
+    assert!(!text.contains("[FAIL]"), "{text}");
+}
+
+#[test]
+fn doctor_reports_missing_ffmpeg_from_env() {
+    let out = wincap()
+        .arg("doctor")
+        .env("WINCAP_FFMPEG", r"C:\nope\ffmpeg.exe")
+        .output()
+        .unwrap();
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("[FAIL] ffmpeg:") && l.contains(r"«C:\nope\ffmpeg.exe»")),
+        "{text}"
+    );
+    assert!(text.contains("[SKIP] кодек: libx264"), "{text}");
 }

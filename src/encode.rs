@@ -77,13 +77,36 @@ impl fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
+/// Видеокодек `record --codec` по умолчанию.
+pub const DEFAULT_CODEC: &str = "libx264";
+/// `record --fps` по умолчанию.
+pub const DEFAULT_FPS: u32 = 30;
+/// `record --crf` по умолчанию.
+pub const DEFAULT_CRF: u32 = 20;
+
+/// Откуда взят ffmpeg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfmpegSource {
+    /// Переменная `WINCAP_FFMPEG`.
+    Env,
+    /// Каталог wincap.exe.
+    ExeDir,
+    /// Переменная `PATH`.
+    Path,
+}
+
 /// Ищет ffmpeg: `WINCAP_FFMPEG` (если задана, то обязана указывать на существующий файл),
 /// затем каталог текущего exe, затем `PATH`.
 pub fn find_ffmpeg() -> Result<PathBuf, EncodeError> {
+    locate_ffmpeg().map(|(p, _)| p)
+}
+
+/// Как [`find_ffmpeg`], но называет и источник.
+pub fn locate_ffmpeg() -> Result<(PathBuf, FfmpegSource), EncodeError> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(Path::to_path_buf));
-    find_ffmpeg_in(
+    locate_ffmpeg_in(
         std::env::var_os("WINCAP_FFMPEG"),
         exe_dir.as_deref(),
         std::env::var_os("PATH"),
@@ -96,10 +119,19 @@ pub fn find_ffmpeg_in(
     exe_dir: Option<&Path>,
     path_var: Option<OsString>,
 ) -> Result<PathBuf, EncodeError> {
+    locate_ffmpeg_in(env_value, exe_dir, path_var).map(|(p, _)| p)
+}
+
+/// Чистая часть поиска с источником: окружение передаётся аргументами.
+pub fn locate_ffmpeg_in(
+    env_value: Option<OsString>,
+    exe_dir: Option<&Path>,
+    path_var: Option<OsString>,
+) -> Result<(PathBuf, FfmpegSource), EncodeError> {
     if let Some(v) = env_value {
         let p = PathBuf::from(v);
         return if p.is_file() {
-            Ok(p)
+            Ok((p, FfmpegSource::Env))
         } else {
             Err(EncodeError::FfmpegEnvMissing(p))
         };
@@ -107,14 +139,14 @@ pub fn find_ffmpeg_in(
     if let Some(dir) = exe_dir {
         let p = dir.join("ffmpeg.exe");
         if p.is_file() {
-            return Ok(p);
+            return Ok((p, FfmpegSource::ExeDir));
         }
     }
     if let Some(path) = path_var {
         for dir in std::env::split_paths(&path) {
             let p = dir.join("ffmpeg.exe");
             if p.is_file() {
-                return Ok(p);
+                return Ok((p, FfmpegSource::Path));
             }
         }
     }

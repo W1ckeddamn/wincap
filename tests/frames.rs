@@ -28,6 +28,59 @@ fn fit_downscale_keeps_buffer_length() {
     assert_eq!(&out[4..8], &p2);
 }
 
+/// Distinct pixel for (x, y).
+fn px(x: u32, y: u32) -> [u8; 4] {
+    [x as u8, y as u8, (10 * y + x) as u8, 255]
+}
+
+fn grid(w: u32, h: u32) -> Vec<u8> {
+    (0..h).flat_map(|y| (0..w).map(move |x| px(x, y))).flatten().collect()
+}
+
+fn at(frame: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * w + x) * 4) as usize;
+    frame[i..i + 4].try_into().unwrap()
+}
+
+#[test]
+fn fit_downscale_2d_picks_rows_and_columns() {
+    // 4x4 -> 2x2 nearest neighbour: source rows and columns 0 and 2.
+    let out = fit_frame(&grid(4, 4), 4, 4, 2, 2);
+    assert_eq!(out.len(), 2 * 2 * 4);
+    assert_eq!(at(&out, 2, 0, 0), px(0, 0));
+    assert_eq!(at(&out, 2, 1, 0), px(2, 0));
+    assert_eq!(at(&out, 2, 0, 1), px(0, 2));
+    assert_eq!(at(&out, 2, 1, 1), px(2, 2));
+}
+
+#[test]
+fn fit_upscale_2d_repeats_pixels() {
+    // 2x2 -> 4x4: each source pixel becomes a 2x2 block.
+    let out = fit_frame(&grid(2, 2), 2, 2, 4, 4);
+    assert_eq!(out.len(), 4 * 4 * 4);
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(at(&out, 4, x, y), px(x / 2, y / 2), "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn fit_non_uniform_2d() {
+    // 3x2 -> 2x3: columns 0, 1; rows 0, 0, 1.
+    let out = fit_frame(&grid(3, 2), 3, 2, 2, 3);
+    let want = [
+        [px(0, 0), px(1, 0)],
+        [px(0, 0), px(1, 0)],
+        [px(0, 1), px(1, 1)],
+    ];
+    for (y, row) in want.iter().enumerate() {
+        for (x, p) in row.iter().enumerate() {
+            assert_eq!(at(&out, 2, x as u32, y as u32), *p, "({x}, {y})");
+        }
+    }
+}
+
 #[test]
 fn fit_zero_source_gives_black_frame() {
     let out = fit_frame(&[], 0, 0, 5, 3);

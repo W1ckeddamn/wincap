@@ -1,15 +1,21 @@
 use std::collections::HashMap;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::core::BOOL;
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+};
+use windows::core::BOOL;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowInfo {
+    // `width`/`height`: видимые границы окна в физических пикселях (как в кадре WGC, если
+    // процесс DPI aware). У свёрнутого окна — размер в развёрнутом виде (`rcNormalPosition`),
+    // а не размер иконки свёрнутого окна.
     pub hwnd: isize,
     pub pid: u32,
     pub process: String,
@@ -40,7 +46,10 @@ pub fn list_windows() -> Vec<WindowInfo> {
     }
 
     let procs = process_names();
-    let mut out: Vec<WindowInfo> = hwnds.into_iter().filter_map(|h| describe(h, &procs)).collect();
+    let mut out: Vec<WindowInfo> = hwnds
+        .into_iter()
+        .filter_map(|h| describe(h, &procs))
+        .collect();
     out.sort_by_key(|w| (w.pid, w.hwnd));
     out
 }
@@ -54,8 +63,9 @@ unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
 fn process_names() -> HashMap<u32, String> {
     use sysinfo::{ProcessRefreshKind, RefreshKind, System};
+    // Имена процессов читаются всегда; память, CPU, командная строка и прочее не нужны.
     match System::new_with_specifics(
-        RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()),
+        RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
     ) {
         Ok(sys) => sys
             .processes()
@@ -100,8 +110,8 @@ fn describe(hwnd: HWND, procs: &HashMap<u32, String>) -> Option<WindowInfo> {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let mut rect = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut rect);
+        let minimized = IsIconic(hwnd).as_bool();
+        let rect = window_size_rect(hwnd, minimized);
         Some(WindowInfo {
             hwnd: hwnd.0 as isize,
             pid,
@@ -109,7 +119,44 @@ fn describe(hwnd: HWND, procs: &HashMap<u32, String>) -> Option<WindowInfo> {
             title,
             width: (rect.right - rect.left).max(0) as u32,
             height: (rect.bottom - rect.top).max(0) as u32,
-            minimized: IsIconic(hwnd).as_bool(),
+            minimized,
         })
+    }
+}
+
+/// Прямоугольник для размера окна. Свёрнутое: положение в развёрнутом виде (`rcNormalPosition`,
+/// с невидимыми рамками изменения размера, поэтому на несколько пикселей больше кадра). Обычное:
+/// видимые границы DWM (`DWMWA_EXTENDED_FRAME_BOUNDS`, ровно то, что пишет WGC), иначе
+/// `GetWindowRect`.
+///
+/// # Safety
+/// `hwnd` — handle окна; устаревший handle только приводит к ошибкам вызовов.
+unsafe fn window_size_rect(hwnd: HWND, minimized: bool) -> RECT {
+    // SAFETY: все буферы живут на стеке на время вызовов.
+    unsafe {
+        if minimized {
+            let mut wp = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                return wp.rcNormalPosition;
+            }
+        } else {
+            let mut rect = RECT::default();
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut RECT as *mut _,
+                size_of::<RECT>() as u32,
+            )
+            .is_ok()
+            {
+                return rect;
+            }
+        }
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        rect
     }
 }

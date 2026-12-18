@@ -44,6 +44,18 @@ fn pid_match_preferred_over_title() {
 }
 
 #[test]
+fn same_pid_with_several_windows_picks_largest() {
+    let all = vec![
+        win(10, 4242, "app.exe", "Tool palette", 300, 200),
+        win(11, 4242, "app.exe", "Main window", 1600, 900),
+        win(12, 4242, "app.exe", "Dialog", 500, 400),
+        win(13, 7, "other.exe", "Huge other", 3840, 2160),
+    ];
+    let found = resolve_target(&all, "4242").unwrap();
+    assert_eq!(found.hwnd, 11);
+}
+
+#[test]
 fn multiple_matches_pick_largest() {
     let all = vec![
         win(1, 1, "chrome.exe", "Chrome small", 800, 600),

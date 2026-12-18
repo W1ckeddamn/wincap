@@ -5,7 +5,6 @@ use crate::windows::{WindowInfo, filter_windows};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetError {
     NotFound(String),
-    NoVisibleWindow(u32),
 }
 
 impl fmt::Display for TargetError {
@@ -13,9 +12,6 @@ impl fmt::Display for TargetError {
         match self {
             TargetError::NotFound(spec) => {
                 write!(f, "окно «{spec}» не найдено среди видимых окон")
-            }
-            TargetError::NoVisibleWindow(pid) => {
-                write!(f, "у процесса с PID {pid} нет видимого окна")
             }
         }
     }
@@ -25,7 +21,10 @@ impl std::error::Error for TargetError {}
 
 /// Выбирает окно по `spec`: число, совпадающее с PID окна, либо подстрока заголовка/процесса.
 /// При нескольких совпадениях берётся окно с наибольшей площадью, при равной площади с меньшим `hwnd`.
-pub fn resolve_target<'a>(all: &'a [WindowInfo], spec: &str) -> Result<&'a WindowInfo, TargetError> {
+pub fn resolve_target<'a>(
+    all: &'a [WindowInfo],
+    spec: &str,
+) -> Result<&'a WindowInfo, TargetError> {
     let needle = spec.trim();
     if needle.is_empty() {
         return Err(TargetError::NotFound(spec.to_string()));

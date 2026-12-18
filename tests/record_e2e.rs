@@ -8,16 +8,21 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, Once, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wincap::capture::{RecordOptions, record};
+use wincap::capture::{AudioOutcome, RecordOptions, record};
+use wincap::capture_audio::kept_wav_path;
 use wincap::encode::find_ffmpeg;
 use wincap::keepalive::KeepAlive;
+use wincap::mux::temp_paths;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT,
+};
+use windows::Win32::Media::Audio::{
+    PlaySoundW, SND_ASYNC, SND_FLAGS, SND_LOOP, SND_MEMORY, SND_NODEFAULT,
 };
 use windows::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -29,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
     WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 const FPS: u32 = 30;
 
@@ -694,6 +699,8 @@ fn stop_flag_finalises_file() {
             duration: None,
             keep_alive: true,
             border: false,
+            audio: false,
+            pid: 0,
         },
         stop,
     )
@@ -928,4 +935,564 @@ fn second_ctrl_c_exits_immediately() {
     let (code, _, stderr) = rec.finish_code(Duration::from_secs(15));
     assert_eq!(code, Some(130));
     assert!(stderr.contains("Повторный Ctrl+C"), "{stderr}");
+}
+
+// ---------- --audio ----------
+//
+// The audio of a test window is the audio of this test process (the window's PID). Tests that
+// record it hold `AUDIO_LOCK`, so the tone of one test never leaks into another one's recording.
+
+static AUDIO_LOCK: Mutex<()> = Mutex::new(());
+
+fn audio_lock() -> MutexGuard<'static, ()> {
+    AUDIO_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The output of an `--audio` recording plus every file wincap may put next to it; all are
+/// removed on drop, also when an assertion panics.
+struct AudioOut {
+    out: TempFile,
+    video_tmp: TempFile,
+    wav_tmp: TempFile,
+    kept_wav: TempFile,
+}
+
+impl AudioOut {
+    fn new(file_name: &str) -> AudioOut {
+        let out =
+            std::env::temp_dir().join(format!("wincap-e2e-{}-{file_name}", std::process::id()));
+        let (v, a) = temp_paths(&out);
+        let kept = kept_wav_path(&out);
+        for p in [&out, &v, &a, &kept] {
+            let _ = std::fs::remove_file(p);
+        }
+        AudioOut {
+            out: TempFile(out),
+            video_tmp: TempFile(v),
+            wav_tmp: TempFile(a),
+            kept_wav: TempFile(kept),
+        }
+    }
+
+    fn assert_no_temp_files(&self) {
+        assert!(
+            !self.video_tmp.exists(),
+            "left behind: {}",
+            self.video_tmp.display()
+        );
+        assert!(
+            !self.wav_tmp.exists(),
+            "left behind: {}",
+            self.wav_tmp.display()
+        );
+    }
+}
+
+fn audio_cmd(win: &TestWindow, out: &Path, secs: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+    cmd.args([
+        "record",
+        &win.title,
+        "--audio",
+        "-d",
+        secs,
+        "--fps",
+        &FPS.to_string(),
+        "-o",
+    ])
+    .arg(out);
+    cmd
+}
+
+/// wincap could not start audio capture on this machine (not the test env var).
+fn audio_unavailable(stderr: &str) -> bool {
+    stderr.contains("не удалось начать запись звука") && !stderr.contains("тестовый сбой")
+}
+
+#[derive(Debug)]
+struct AudioProbe {
+    codec: String,
+    sample_rate: u32,
+    channels: u32,
+    start: f64,
+    duration: f64,
+}
+
+/// First audio stream of `file`, `None` when there is none.
+fn probe_audio(t: &Tools, file: &Path) -> Option<AudioProbe> {
+    let out = Command::new(&t.ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_name,sample_rate,channels,start_time,duration",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ffprobe failed");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    eprintln!("ffprobe audio {}:\n{text}", file.display());
+    let get = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .map(|v| v.trim().to_string())
+    };
+    Some(AudioProbe {
+        codec: get("codec_name")?,
+        sample_rate: get("sample_rate")?.parse().unwrap(),
+        channels: get("channels")?.parse().unwrap(),
+        // A WAV has no start time ("N/A").
+        start: get("start_time")?.parse().unwrap_or(0.0),
+        duration: get("duration")?.parse().unwrap(),
+    })
+}
+
+/// (seconds from the file start to the first sound, max volume in dB) of the first audio stream.
+fn sound_onset_and_peak(t: &Tools, file: &Path, start: f64) -> (f64, f64) {
+    let out = Command::new(&t.ffmpeg)
+        .args(["-v", "info", "-nostats", "-i"])
+        .arg(file)
+        .args([
+            "-map",
+            "0:a:0",
+            "-af",
+            "silencedetect=n=-45dB:d=0.1,volumedetect",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let num = |key: &str| {
+        err.lines().find_map(|l| {
+            let rest = l.split(key).nth(1)?;
+            rest.split_whitespace().next()?.parse::<f64>().ok()
+        })
+    };
+    let peak = num("max_volume: ").expect("volumedetect output");
+    // A silent head shows up as a silence starting at the stream start.
+    let onset = match (num("silence_start: "), num("silence_end: ")) {
+        (Some(s), Some(e)) if s <= start + 0.05 => e,
+        _ => start,
+    };
+    (onset, peak)
+}
+
+/// A quiet looping 440 Hz tone played by this test process (PlaySound), stopped on drop.
+struct Tone {
+    _wav: Vec<u8>,
+}
+
+impl Tone {
+    /// `None` when the system cannot play sound (no audio device).
+    fn start() -> Option<Tone> {
+        const RATE: u32 = 48_000;
+        let samples: Vec<i16> = (0..RATE)
+            .map(|i| {
+                let x = (2.0 * std::f64::consts::PI * 440.0 * f64::from(i) / f64::from(RATE)).sin();
+                (x * 0.05 * 32767.0) as i16
+            })
+            .collect();
+        let data_len = samples.len() as u32 * 2;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&RATE.to_le_bytes());
+        wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        // SAFETY: SND_MEMORY reads the WAV image from `wav`, which lives until `Drop` stops
+        // playback first.
+        let ok = unsafe {
+            PlaySoundW(
+                PCWSTR(wav.as_ptr().cast()),
+                None,
+                SND_MEMORY | SND_ASYNC | SND_LOOP | SND_NODEFAULT,
+            )
+        };
+        ok.as_bool().then_some(Tone { _wav: wav })
+    }
+}
+
+impl Drop for Tone {
+    fn drop(&mut self) {
+        // SAFETY: a null sound stops the playback of this process.
+        unsafe {
+            let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
+        }
+    }
+}
+
+macro_rules! tone_or_skip {
+    () => {
+        match Tone::start() {
+            Some(t) => t,
+            None => {
+                eprintln!("SKIP: не удалось воспроизвести тон (нет аудиоустройства?)");
+                return;
+            }
+        }
+    };
+}
+
+/// The file has an AAC track of digital silence that ends with the video.
+fn assert_silent_track_like_video(t: &Tools, file: &Path, video_duration: f64) {
+    let a = probe_audio(t, file).expect("audio stream");
+    assert_eq!(
+        (a.codec.as_str(), a.sample_rate, a.channels),
+        ("aac", 48_000, 2)
+    );
+    assert_near(
+        a.start + a.duration,
+        video_duration,
+        0.15,
+        "audio ends with the video",
+    );
+    let (_, peak) = sound_onset_and_peak(t, file, a.start);
+    assert!(peak < -80.0, "a silent process gives silence: {peak} dB");
+}
+
+fn ready_line(stdout: &str) -> &str {
+    stdout
+        .lines()
+        .find(|l| l.starts_with("Готово:"))
+        .unwrap_or_else(|| panic!("no summary line: {stdout}"))
+}
+
+#[test]
+fn no_audio_flag_leaves_no_temp_files() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new("noaudio");
+    let files = AudioOut::new("noaudio.mp4");
+    let mut rec = spawn_record(&win.title, &files.out, "2");
+    rec.wait_started();
+    // While recording, the video goes straight to -o: no temp files appear.
+    while rec.running() {
+        files.assert_no_temp_files();
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (ok, stdout, stderr) = rec.finish(Duration::from_secs(5));
+    assert!(ok);
+    files.assert_no_temp_files();
+    assert!(!files.kept_wav.exists());
+    // The summary line is unchanged without --audio.
+    assert_eq!(
+        ready_line(&stdout),
+        format!("Готово: 60 кадров, 2.0 с, файл «{}».", files.out.display())
+    );
+    assert!(
+        !stdout.contains("звук") && !stderr.contains("звук"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        probe_audio(&t, &files.out).is_none(),
+        "no audio stream without --audio"
+    );
+    assert_eq!(probe(&t, &files.out).frames, 60);
+}
+
+#[test]
+fn audio_flag_on_silent_window() {
+    let t = tools_or_skip!();
+    let _lock = audio_lock();
+    let win = TestWindow::new("silent");
+    let files = AudioOut::new("silent.mp4");
+    let (code, stdout, stderr) =
+        spawn(audio_cmd(&win, &files.out, "3")).finish_code(Duration::from_secs(25));
+    assert_eq!(code, Some(0));
+    files.assert_no_temp_files();
+    let p = probe(&t, &files.out);
+    assert_near(f64::from(p.frames), 90.0, 2.0, "frames");
+    assert_decodes_cleanly(&t, &files.out);
+    if audio_unavailable(&stderr) {
+        eprintln!("SKIP (sound part): process audio capture is not available here: {stderr}");
+        assert!(ready_line(&stdout).ends_with(", без звука (звук не записан)."));
+        return;
+    }
+    assert!(!files.kept_wav.exists());
+    // This process plays nothing. Process loopback either gives no block at all (no mux, the
+    // video is -o) or, as WASAPI does on Windows 11, a stream of silence that is muxed.
+    if stdout.contains("Звука не было") {
+        assert!(ready_line(&stdout).ends_with(", без звука (звука не было)."));
+        assert!(probe_audio(&t, &files.out).is_none());
+    } else {
+        assert!(stdout.contains("Звук записан и склеен"), "{stdout}");
+        assert!(ready_line(&stdout).ends_with(", со звуком."), "{stdout}");
+        assert_silent_track_like_video(&t, &files.out, p.duration);
+    }
+}
+
+#[test]
+fn audio_start_failure_keeps_video() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new("audiofail");
+    let files = AudioOut::new("audiofail.mp4");
+    let mut cmd = audio_cmd(&win, &files.out, "2");
+    cmd.env("WINCAP_AUDIO_FAIL_FOR_TEST", "1");
+    let (code, stdout, stderr) = spawn(cmd).finish_code(Duration::from_secs(20));
+    assert_eq!(code, Some(0), "the video is recorded anyway");
+    let lines: Vec<_> = stderr.lines().filter(|l| l.contains("звук")).collect();
+    assert_eq!(lines.len(), 1, "one line about the audio: {stderr}");
+    assert!(
+        lines[0].contains("Запись продолжается без звука"),
+        "{stderr}"
+    );
+    assert!(
+        ready_line(&stdout).ends_with(", без звука (звук не записан)."),
+        "{stdout}"
+    );
+    files.assert_no_temp_files();
+    assert!(!files.kept_wav.exists());
+    assert_eq!(probe(&t, &files.out).frames, 60);
+    assert!(probe_audio(&t, &files.out).is_none());
+    assert_decodes_cleanly(&t, &files.out);
+}
+
+/// The real WASAPI start path with a PID that does not exist.
+#[test]
+fn audio_for_missing_process_keeps_video() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new("nopid");
+    let files = AudioOut::new("nopid.mp4");
+    let summary = record(
+        RecordOptions {
+            hwnd: win.hwnd,
+            fps: FPS,
+            crf: 20,
+            codec: "libx264".into(),
+            output: files.out.to_path_buf(),
+            duration: Some(Duration::from_secs(1)),
+            keep_alive: true,
+            border: false,
+            audio: true,
+            // PIDs are multiples of 4; this one is never handed out.
+            pid: u32::MAX - 2,
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("record");
+    eprintln!("missing PID: {summary:?}");
+    files.assert_no_temp_files();
+    assert!(!files.kept_wav.exists());
+    let p = probe(&t, &files.out);
+    assert_eq!(u64::from(p.frames), summary.frames);
+    // The start fails (one warning line), or WASAPI accepts the PID and gives no audio or, as on
+    // Windows 11, a stream of silence.
+    match summary.audio {
+        AudioOutcome::Failed | AudioOutcome::NoSound => {
+            assert!(probe_audio(&t, &files.out).is_none());
+        }
+        AudioOutcome::Muxed => assert_silent_track_like_video(&t, &files.out, p.duration),
+        AudioOutcome::Off => panic!("--audio was requested"),
+    }
+}
+
+#[test]
+fn stop_flag_with_audio_finalises_file() {
+    let t = tools_or_skip!();
+    let _lock = audio_lock();
+    let win = TestWindow::new("stopaudio");
+    let files = AudioOut::new("stopaudio.mp4");
+    let stop = Arc::new(AtomicBool::new(false));
+    let setter = stop.clone();
+    let timer = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(2));
+        setter.store(true, Ordering::SeqCst);
+    });
+    let summary = record(
+        RecordOptions {
+            hwnd: win.hwnd,
+            fps: FPS,
+            crf: 20,
+            codec: "libx264".into(),
+            output: files.out.to_path_buf(),
+            duration: None,
+            keep_alive: true,
+            border: false,
+            audio: true,
+            pid: std::process::id(),
+        },
+        stop,
+    )
+    .expect("record");
+    timer.join().unwrap();
+    eprintln!("{summary:?}");
+    files.assert_no_temp_files();
+    assert!(!files.kept_wav.exists());
+    let p = probe(&t, &files.out);
+    assert_eq!(u64::from(p.frames), summary.frames);
+    assert_near(p.duration, summary.seconds, 0.1, "duration");
+    if summary.audio == AudioOutcome::Muxed {
+        assert_silent_track_like_video(&t, &files.out, p.duration);
+    }
+    assert_decodes_cleanly(&t, &files.out);
+}
+
+#[test]
+fn console_break_with_audio_cleans_up() {
+    let t = tools_or_skip!();
+    let _lock = audio_lock();
+    let win = TestWindow::new("breakaudio");
+    let files = AudioOut::new("breakaudio.mp4");
+    let cmd = group_cmd(
+        &["record", &win.title, "--audio", "--fps", &FPS.to_string()],
+        &files.out,
+    );
+    let mut rec = spawn(cmd);
+    rec.wait_started();
+    thread::sleep(Duration::from_millis(1500));
+    if !rec.ctrl_break() {
+        eprintln!("SKIP: no console to send Ctrl+Break");
+        return;
+    }
+    let (code, stdout, _) = rec.finish_code(Duration::from_secs(10));
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("Готово"), "{stdout}");
+    files.assert_no_temp_files();
+    let p = probe(&t, &files.out);
+    assert_near(p.duration, 1.5, 0.4, "duration");
+    assert_decodes_cleanly(&t, &files.out);
+}
+
+/// A real sound through the real WASAPI path: the tone starts about 1 s after the video, so the
+/// audio must start about 1 s into the file and last until the end of the video. The output
+/// name has a space and Cyrillic letters and the file exists beforehand.
+#[test]
+fn audio_tone_is_recorded_and_muxed() {
+    let t = tools_or_skip!();
+    let _lock = audio_lock();
+    let win = TestWindow::new("tone");
+    let files = AudioOut::new("тон с пробелом.mp4");
+    std::fs::write(&*files.out, b"old file to be replaced").unwrap();
+    // Skip before spawning wincap: a skip after it would kill it mid-recording.
+    drop(tone_or_skip!());
+    let mut rec = spawn(audio_cmd(&win, &files.out, "4"));
+    rec.wait_started();
+    thread::sleep(Duration::from_millis(1000));
+    let tone = tone_or_skip!();
+    let (code, stdout, stderr) = rec.finish_code(Duration::from_secs(25));
+    drop(tone);
+    assert_eq!(code, Some(0));
+    if audio_unavailable(&stderr) {
+        eprintln!("SKIP (sound part): process audio capture is not available here");
+        return;
+    }
+    assert!(
+        stdout.contains("Звук записан и склеен"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(ready_line(&stdout).ends_with(", со звуком."), "{stdout}");
+    files.assert_no_temp_files();
+    assert!(!files.kept_wav.exists());
+
+    let v = probe(&t, &files.out);
+    assert_near(f64::from(v.frames), 120.0, 2.0, "frames");
+    let a = probe_audio(&t, &files.out).expect("audio stream");
+    assert_eq!(
+        (a.codec.as_str(), a.sample_rate, a.channels),
+        ("aac", 48_000, 2)
+    );
+    let (onset, peak) = sound_onset_and_peak(&t, &files.out, a.start);
+    eprintln!(
+        "audio onset {onset:.3} s, peak {peak} dB, audio ends {:.3} s",
+        a.start + a.duration
+    );
+    assert!(peak > -40.0, "the tone is in the file: {peak} dB");
+    assert_near(
+        onset,
+        1.0,
+        0.3,
+        "audio onset (tone started ~1 s after the video)",
+    );
+    assert_near(
+        a.start + a.duration,
+        v.duration,
+        0.15,
+        "audio ends with the video",
+    );
+    assert_decodes_cleanly(&t, &files.out);
+}
+
+/// ffmpeg cannot write the final file (unknown extension), after the video temp is complete:
+/// the video becomes -o and the audio stays next to it as `<out>.wav`.
+#[test]
+fn audio_mux_failure_keeps_video_and_wav() {
+    let t = tools_or_skip!();
+    let _lock = audio_lock();
+    let win = TestWindow::new("muxfail");
+    let files = AudioOut::new("muxfail.zzz");
+    let tone = tone_or_skip!();
+    let (code, stdout, stderr) =
+        spawn(audio_cmd(&win, &files.out, "2")).finish_code(Duration::from_secs(25));
+    drop(tone);
+    assert_eq!(code, Some(0), "the video is kept: exit code 0");
+    if audio_unavailable(&stderr) {
+        eprintln!("SKIP (sound part): process audio capture is not available here");
+        return;
+    }
+    assert!(stderr.contains("ffmpeg не смог склеить"), "{stderr}");
+    assert!(stderr.contains("Видео сохранено без звука"), "{stderr}");
+    assert!(
+        ready_line(&stdout).ends_with(", без звука (звук не записан)."),
+        "{stdout}"
+    );
+    files.assert_no_temp_files();
+    assert_eq!(probe(&t, &files.out).frames, 60);
+    assert!(
+        probe_audio(&t, &files.out).is_none(),
+        "-o is the video only"
+    );
+    assert_decodes_cleanly(&t, &files.out);
+    // The kept WAV is a valid audio file with the tone.
+    let a = probe_audio(&t, &files.kept_wav).expect("kept WAV");
+    assert_eq!((a.sample_rate, a.channels), (48_000, 2));
+    let (_, peak) = sound_onset_and_peak(&t, &files.kept_wav, a.start);
+    assert!(peak > -40.0, "{peak} dB");
+}
+
+/// Regression: after a recording with audio, a second `record()` in the same process used to
+/// crash (STATUS_ACCESS_VIOLATION in the window capture start: the process MTA was torn down).
+#[test]
+fn record_again_after_audio_in_same_process() {
+    let t = tools_or_skip!();
+    let _lock = audio_lock();
+    let win = TestWindow::new("again");
+    for (i, audio) in [true, false, true].into_iter().enumerate() {
+        let files = AudioOut::new(&format!("again{i}.mp4"));
+        let summary = record(
+            RecordOptions {
+                hwnd: win.hwnd,
+                fps: FPS,
+                crf: 20,
+                codec: "libx264".into(),
+                output: files.out.to_path_buf(),
+                duration: Some(Duration::from_secs(1)),
+                keep_alive: true,
+                border: false,
+                audio,
+                pid: std::process::id(),
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("record");
+        eprintln!("run {i}: {summary:?}");
+        assert_eq!(summary.audio == AudioOutcome::Off, !audio);
+        files.assert_no_temp_files();
+        assert_eq!(u64::from(probe(&t, &files.out).frames), summary.frames);
+    }
 }

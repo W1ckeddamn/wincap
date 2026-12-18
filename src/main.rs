@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
-use wincap::capture::{CaptureError, RecordOptions, record};
+use wincap::capture::{AudioOutcome, CaptureError, RecordOptions, record};
 use wincap::encode::find_ffmpeg;
 use wincap::target::resolve_target;
 use wincap::windows::{filter_windows, list_windows};
@@ -31,7 +31,7 @@ enum Cmd {
         /// Подстрока заголовка или имени процесса
         filter: Option<String>,
     },
-    /// Записать окно в видеофайл (только картинка)
+    /// Записать окно в видеофайл (картинка; звук приложения — с --audio)
     Record {
         /// PID, часть заголовка или имя процесса
         window: String,
@@ -56,6 +56,9 @@ enum Cmd {
         /// Показывать жёлтую рамку захвата вокруг окна (по умолчанию скрыта)
         #[arg(long)]
         border: bool,
+        /// Записать и звук приложения окна (нужна Windows 11, сборка 20348+)
+        #[arg(long)]
+        audio: bool,
     },
 }
 
@@ -126,6 +129,7 @@ fn main() -> ExitCode {
             codec,
             no_keep_alive,
             border,
+            audio,
         } => run_record(RecordArgs {
             window,
             output,
@@ -135,6 +139,7 @@ fn main() -> ExitCode {
             codec,
             keep_alive: !no_keep_alive,
             border,
+            audio,
         }),
     }
 }
@@ -148,6 +153,7 @@ struct RecordArgs {
     codec: String,
     keep_alive: bool,
     border: bool,
+    audio: bool,
 }
 
 /// Код выхода: 0, если записан хотя бы один кадр (в том числе когда окно закрылось посреди
@@ -207,11 +213,20 @@ fn run_record(a: RecordArgs) -> ExitCode {
         duration: a.duration,
         keep_alive: a.keep_alive,
         border: a.border,
+        audio: a.audio,
+        pid: target.pid,
     };
     match record(opts, stop) {
         Ok(s) => {
+            // Без --audio строка не меняется.
+            let sound = match s.audio {
+                AudioOutcome::Off => "",
+                AudioOutcome::Muxed => ", со звуком",
+                AudioOutcome::NoSound => ", без звука (звука не было)",
+                AudioOutcome::Failed => ", без звука (звук не записан)",
+            };
             println!(
-                "Готово: {} кадров, {:.1} с, файл «{}».",
+                "Готово: {} кадров, {:.1} с, файл «{}»{sound}.",
                 s.frames,
                 s.seconds,
                 a.output.display()

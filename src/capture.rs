@@ -2,9 +2,11 @@
 //! → последний кадр в общем буфере → основной цикл по `Pacer` пишет его в `Encoder` (ffmpeg).
 //!
 //! Все выходы идут через RAII: `Encoder` в `Drop` закрывает stdin и ждёт ffmpeg (файл
-//! дописывается), `CaptureGuard` останавливает захват, `KeepAlive` в `Drop` снимает защиту.
-//! Переменные объявлены в обратном порядке, поэтому при ошибке или панике защита снимается
-//! последней. Обычный выход делает то же явно и проверяет результат `Encoder::finish`.
+//! дописывается), `CaptureGuard` останавливает захват, `AudioSession` (только с `--audio`)
+//! останавливает звук и превращает временное видео в `-o`, `KeepAlive` в `Drop` снимает защиту.
+//! Переменные объявлены в обратном порядке, поэтому при ошибке или панике видео дописано раньше,
+//! чем `AudioSession` его переносит, а защита снимается последней. Обычный выход делает то же
+//! явно: проверяет `Encoder::finish`, снимает защиту, затем `AudioSession::finish` склеивает.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -26,9 +28,12 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
+pub use crate::capture_audio::AudioOutcome;
+use crate::capture_audio::{AudioSession, plan_outputs};
 use crate::encode::{EncodeError, EncodeOptions, Encoder, find_ffmpeg, output_size};
 use crate::frames::{BlackDetector, Pacer, fit_frame};
 use crate::keepalive::KeepAlive;
+use crate::mux::mux;
 
 /// Сколько ждать первого пригодного кадра (не меньше 2x2), пока окно НЕ свёрнуто. Пока окно
 /// свёрнуто, ожидание не ограничено: запись начнётся, когда окно развернут.
@@ -56,6 +61,10 @@ pub struct RecordOptions {
     pub keep_alive: bool,
     /// Оставить жёлтую рамку захвата Windows (по умолчанию она скрыта, где это возможно).
     pub border: bool,
+    /// Записать и звук процесса `pid` (`--audio`), по умолчанию `false`.
+    pub audio: bool,
+    /// PID владельца окна (`WindowInfo.pid`); нужен только для звука.
+    pub pid: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +72,8 @@ pub struct RecordSummary {
     pub frames: u64,
     pub seconds: f64,
     pub black_warning: bool,
+    /// Итог звука; `Off` без `--audio`.
+    pub audio: AudioOutcome,
 }
 
 #[derive(Debug)]
@@ -330,6 +341,11 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         wait_for(RESTORE_TIMEOUT, || !window_iconic(opts.hwnd) || stopped());
     }
 
+    // С `--audio` видео пишется во временный файл; `AudioSession` объявлена раньше захвата и
+    // `Encoder`, поэтому при ошибке удаляется после них, когда видео уже дописано.
+    let (video_target, audio_wav) = plan_outputs(&opts.output, opts.audio);
+    let mut audio = audio_wav.map(|wav| AudioSession::new(&opts.output, video_target.clone(), wav));
+
     let shared = Arc::new(Shared::default());
     let start = |border: DrawBorderSettings| {
         Handler::start_free_threaded(Settings::new(
@@ -363,6 +379,10 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     }
     .map_err(|e| CaptureError::Capture(e.to_string()))?;
     let mut capture = CaptureGuard(Some(control));
+    // Звук запускается, когда захват видео уже идёт; сбой — одна строка, видео продолжается.
+    if let Some(a) = audio.as_mut() {
+        a.start(opts.pid);
+    }
     let window_gone = || shared.closed.load(Ordering::SeqCst) || !window_alive(opts.hwnd);
     // Поток захвата завершился, а окно живо. Закрытие окна тоже завершает поток, поэтому
     // сначала даём окну немного времени исчезнуть.
@@ -433,13 +453,16 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         fps: opts.fps,
         crf: opts.crf,
         codec: opts.codec.clone(),
-        output: opts.output.clone(),
+        output: video_target,
     };
     let encode_err = |err| CaptureError::Encode {
         err,
         output: opts.output.clone(),
     };
     let mut encoder = Encoder::start(&ffmpeg, &enc_opts).map_err(encode_err)?;
+    if let Some(a) = audio.as_mut() {
+        a.video_started();
+    }
     let (out_w, out_h) = output_size(width, height);
     println!("Запись началась: {out_w}x{out_h}. Остановка — Ctrl+C.");
 
@@ -450,6 +473,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     let mut frame_real = false;
     let mut frame_seq = 0u64;
     let mut frames = 0u64;
+    // Нулевой кадр видео соответствует этому моменту (по нему считается смещение звука).
     let started = Instant::now();
     let interval = poll_interval(opts.fps);
     let mut iconic_since: Option<Instant> = None;
@@ -526,6 +550,13 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     drop(capture);
     encoder.finish().map_err(encode_err)?;
     drop(keep_alive);
+    // Видео дописано: остановить звук, склеить или применить правила сбоя.
+    let audio = match audio {
+        Some(a) => a.finish(started, |video, wav, offset, out| {
+            mux(&ffmpeg, video, wav, offset, out)
+        }),
+        None => AudioOutcome::Off,
+    };
 
     if let Some(e) = capture_error {
         return Err(CaptureError::Capture(format!(
@@ -541,6 +572,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         frames,
         seconds: frames as f64 / f64::from(opts.fps),
         black_warning,
+        audio,
     })
 }
 

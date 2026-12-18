@@ -55,6 +55,36 @@ fn record_rejects_non_positive_duration() {
 }
 
 #[test]
+fn record_help_mentions_audio() {
+    let out = wincap().args(["record", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("--audio"), "help: {help}");
+    assert!(help.contains("звук"), "help: {help}");
+}
+
+#[test]
+fn audio_flag_parses() {
+    let fake_ffmpeg = std::env::current_exe().unwrap();
+    let out = wincap()
+        .args([
+            "record",
+            "wincap-нет-такого-окна-7f3a9c",
+            "--audio",
+            "-d",
+            "1",
+        ])
+        .env("WINCAP_FFMPEG", &fake_ffmpeg)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    // The window lookup fails, not argument parsing.
+    assert!(err.contains("не найдено"), "stderr: {err}");
+    assert!(!err.contains("unexpected argument"), "stderr: {err}");
+}
+
+#[test]
 fn record_without_ffmpeg_shows_hint() {
     let out = wincap()
         .args(["record", "x", "-d", "1"])

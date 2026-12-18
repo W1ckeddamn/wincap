@@ -248,3 +248,44 @@ fn doctor_reports_missing_ffmpeg_from_env() {
     );
     assert!(text.contains("[SKIP] кодек: libx264"), "{text}");
 }
+
+#[test]
+fn record_help_lists_capture_modes() {
+    let out = wincap().args(["record", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout).into_owned();
+    for mode in ["wgc", "gdi", "dxgi"] {
+        assert!(help.contains(mode), "help lacks {mode}: {help}");
+    }
+    assert!(help.contains("--capture"), "{help}");
+}
+
+#[test]
+fn capture_flag_rejects_an_unknown_mode() {
+    let out = wincap()
+        .args(["record", "x", "--capture", "magic"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("magic") && err.contains("wgc"), "{err}");
+}
+
+#[test]
+fn capture_flag_accepts_every_mode() {
+    // The window does not exist, so each run must get past argument parsing and fail on the
+    // window lookup, not on the flag.
+    let fake_ffmpeg = std::env::current_exe().unwrap();
+    for mode in ["wgc", "gdi", "dxgi"] {
+        let out = wincap()
+            .args(["record", "wincap-нет-такого-окна-7f3a9c", "--capture", mode])
+            .env("WINCAP_FFMPEG", &fake_ffmpeg)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("не найдено"),
+            "{mode}: {}",
+            stderr(&out)
+        );
+    }
+}

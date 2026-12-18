@@ -10,24 +10,15 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
-use windows_capture::capture::{
-    CaptureControl, Context, GraphicsCaptureApiError, GraphicsCaptureApiHandler,
-};
-use windows_capture::frame::Frame;
-use windows_capture::graphics_capture_api::{self, InternalCaptureControl};
-use windows_capture::settings::{
-    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
-};
-use windows_capture::window::Window;
 
+use crate::backend::{CaptureBackend, Shared, Source};
 pub use crate::capture_audio::AudioOutcome;
 use crate::capture_audio::{AudioSession, plan_outputs};
 use crate::encode::{EncodeError, EncodeOptions, Encoder, find_ffmpeg, output_size};
@@ -69,6 +60,8 @@ pub struct RecordOptions {
     pub audio: bool,
     /// PID владельца окна (`WindowInfo.pid`); нужен только для звука.
     pub pid: u32,
+    /// Способ захвата кадров (`--capture`).
+    pub backend: CaptureBackend,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,82 +129,18 @@ impl fmt::Display for CaptureError {
 
 impl std::error::Error for CaptureError {}
 
-/// Последний пришедший кадр (BGRA без отступов строк).
-#[derive(Default)]
-struct Latest {
-    data: Vec<u8>,
-    width: u32,
-    height: u32,
-    /// Номер кадра от захвата; 0 означает «кадров ещё не было».
-    seq: u64,
-}
-
-#[derive(Default)]
-struct Shared {
-    latest: Mutex<Latest>,
-    closed: AtomicBool,
-}
-
-impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Latest> {
-        self.latest.lock().unwrap_or_else(|p| p.into_inner())
-    }
-}
-
-struct Handler {
-    shared: Arc<Shared>,
-    scratch: Vec<u8>,
-}
-
-impl GraphicsCaptureApiHandler for Handler {
-    type Flags = Arc<Shared>;
-    type Error = String;
-
-    fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self {
-            shared: ctx.flags,
-            scratch: Vec::new(),
-        })
-    }
-
-    fn on_frame_arrived(
-        &mut self,
-        frame: &mut Frame,
-        _control: InternalCaptureControl,
-    ) -> Result<(), Self::Error> {
-        // Ошибка из колбэка остановила бы захват, поэтому плохой кадр просто пропускаем.
-        let Ok(buffer) = frame.buffer() else {
-            return Ok(());
-        };
-        let (w, h) = (buffer.width(), buffer.height());
-        let pixels = buffer.as_nopadding_buffer(&mut self.scratch);
-        let mut latest = self.shared.lock();
-        latest.data.clear();
-        latest.data.extend_from_slice(pixels);
-        latest.width = w;
-        latest.height = h;
-        latest.seq += 1;
-        Ok(())
-    }
-
-    fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.shared.closed.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-/// Останавливает поток захвата при любом выходе.
-struct CaptureGuard(Option<CaptureControl<Handler, String>>);
+/// Останавливает источник кадров при любом выходе.
+struct CaptureGuard(Option<Box<dyn Source>>);
 
 impl CaptureGuard {
     fn finished(&self) -> bool {
-        self.0.as_ref().is_none_or(CaptureControl::is_finished)
+        self.0.as_ref().is_none_or(|c| c.finished())
     }
 
-    /// Ошибка завершившегося потока захвата, текстом.
+    /// Ошибка завершившегося источника, текстом.
     fn take_error(&mut self) -> String {
-        match self.0.take().map(CaptureControl::stop) {
-            Some(Err(e)) => e.to_string(),
+        match self.0.take().map(Source::stop) {
+            Some(Err(e)) => e,
             _ => "поток захвата завершился без сообщения об ошибке".into(),
         }
     }
@@ -431,6 +360,18 @@ fn start_keep_alive(hwnd: isize) -> Option<KeepAlive> {
     }
 }
 
+/// Запускает источник кадров выбранного режима.
+fn start_source(opts: &RecordOptions, shared: &Arc<Shared>) -> Result<Box<dyn Source>, String> {
+    match opts.backend {
+        CaptureBackend::Wgc => crate::backend_wgc::start(opts.hwnd, opts.border, shared),
+        CaptureBackend::Gdi => crate::backend_gdi::start(opts.hwnd, opts.fps, shared),
+        CaptureBackend::Dxgi => Err(format!(
+            "режим захвата {} ещё не реализован",
+            opts.backend.name()
+        )),
+    }
+}
+
 /// Записывает окно `opts.hwnd` в `opts.output` до `stop`, `duration` или закрытия окна.
 pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummary, CaptureError> {
     let ffmpeg = find_ffmpeg().map_err(|err| CaptureError::Encode {
@@ -462,37 +403,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     let mut audio = audio_wav.map(|wav| AudioSession::new(&opts.output, video_target.clone(), wav));
 
     let shared = Arc::new(Shared::default());
-    let start = |border: DrawBorderSettings| {
-        Handler::start_free_threaded(Settings::new(
-            Window::from_raw_hwnd(opts.hwnd as *mut _),
-            CursorCaptureSettings::Default,
-            border,
-            SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
-            DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
-            shared.clone(),
-        ))
-    };
-    // Без рамки захвата по умолчанию (IsBorderRequired = false, только Windows 11). Если
-    // система не даёт её убрать (`BorderConfigUnsupported`), пишем с рамкой; любая другая
-    // ошибка старта — это ошибка захвата.
-    let control = if opts.border {
-        start(DrawBorderSettings::Default)
-    } else {
-        match start(DrawBorderSettings::WithoutBorder) {
-            Err(GraphicsCaptureApiError::GraphicsCaptureApiError(
-                graphics_capture_api::Error::BorderConfigUnsupported,
-            )) => {
-                println!(
-                    "Рамку захвата скрыть не удалось (нужна Windows 11), запись пойдёт с рамкой."
-                );
-                start(DrawBorderSettings::Default)
-            }
-            other => other,
-        }
-    }
-    .map_err(|e| CaptureError::Capture(e.to_string()))?;
+    let control = start_source(&opts, &shared).map_err(CaptureError::Capture)?;
     let mut capture = CaptureGuard(Some(control));
     // Звук запускается, когда захват видео уже идёт; сбой — одна строка, видео продолжается.
     if let Some(a) = audio.as_mut() {
@@ -627,7 +538,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
                     eprintln!(
                         "Предупреждение: окно отдаёт полностью чёрные кадры. Обычно это защита \
                          от захвата (DRM) или эксклюзивный полноэкранный режим; попробуйте \
-                         режим «окно без рамки»."
+                         режим «окно без рамки» или --capture gdi."
                     );
                 }
             }

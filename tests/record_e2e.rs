@@ -701,6 +701,7 @@ fn stop_flag_finalises_file() {
             border: false,
             audio: false,
             pid: 0,
+            backend: Default::default(),
         },
         stop,
     )
@@ -1288,6 +1289,7 @@ fn audio_for_missing_process_keeps_video() {
             audio: true,
             // PIDs are multiples of 4; this one is never handed out.
             pid: u32::MAX - 2,
+            backend: Default::default(),
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -1332,6 +1334,7 @@ fn stop_flag_with_audio_finalises_file() {
             border: false,
             audio: true,
             pid: std::process::id(),
+            backend: Default::default(),
         },
         stop,
     )
@@ -1488,6 +1491,7 @@ fn record_in_process(win: &TestWindow, out: &Path, secs: u64, audio: bool) -> Re
             border: false,
             audio,
             pid: std::process::id(),
+            backend: Default::default(),
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -1585,4 +1589,51 @@ fn closing_window_mid_recording_with_audio_finalises_file() {
     {
         assert_silent_track_like_video(&t, &files.out, p.duration);
     }
+}
+
+fn spawn_record_with(title: &str, out: &Path, secs: &str, mode: &str) -> Recording {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+    cmd.args(["record", title, "-d", secs, "--fps", &FPS.to_string()])
+        .args(["--capture", mode, "-o"])
+        .arg(out);
+    spawn(cmd)
+}
+
+#[test]
+fn gdi_mode_records_the_window_at_the_wgc_size() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new("gdi");
+    let ref_file = out_path("gdi-ref");
+    let (ok, _, _) = spawn_record(&win.title, &ref_file, "1").finish(Duration::from_secs(20));
+    assert!(ok);
+    let reference = probe(&t, &ref_file);
+
+    let file = out_path("gdi");
+    let (ok, stdout, stderr) =
+        spawn_record_with(&win.title, &file, "2", "gdi").finish(Duration::from_secs(20));
+    assert!(ok, "{stdout}\n{stderr}");
+    let p = probe(&t, &file);
+    // Visible DWM bounds on both sides: the same size, with the invisible frame cut off.
+    assert_eq!(
+        (p.width, p.height),
+        (reference.width, reference.height),
+        "{stdout}"
+    );
+    assert_eq!(p.frames, 60);
+    assert_frames_change(&t, &file, 5, 58);
+}
+
+#[test]
+fn gdi_mode_survives_the_window_closing() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new("gdiclose");
+    let file = out_path("gdiclose");
+    let mut rec = spawn_record_with(&win.title, &file, "30", "gdi");
+    rec.wait_started();
+    thread::sleep(Duration::from_millis(1500));
+    win.close();
+    let (ok, stdout, stderr) = rec.finish(Duration::from_secs(20));
+    assert!(ok, "{stdout}\n{stderr}");
+    assert!(stdout.contains("Окно закрыто"), "{stdout}");
+    assert!(probe(&t, &file).frames > 10);
 }

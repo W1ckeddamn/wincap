@@ -1,4 +1,7 @@
 pub mod audio;
+pub mod backend;
+mod backend_gdi;
+mod backend_wgc;
 pub mod capture;
 pub mod capture_audio;
 pub mod doctor;

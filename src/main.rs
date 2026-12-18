@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use wincap::backend::CaptureBackend;
 use wincap::capture::{AudioOutcome, CaptureError, RecordOptions, record};
 use wincap::capture_audio::check_audio_container;
 use wincap::doctor;
@@ -64,6 +65,11 @@ enum Cmd {
         /// Записать и звук приложения окна (нужна Windows 11, сборка 20348+)
         #[arg(long)]
         audio: bool,
+        /// Способ захвата: wgc (по умолчанию: одно окно, рамка скрыта на Windows 11), gdi (любая
+        /// Windows, без рамки, медленно, у GPU-окон бывают чёрные кадры) или dxgi (быстро, но
+        /// пишет то, что видно на экране: перекрытое окно покажет окно сверху)
+        #[arg(long, value_enum, default_value_t = CaptureBackend::Wgc)]
+        capture: CaptureBackend,
     },
     /// Проверить окружение без записи: ffmpeg, захват окон, рамку, кодек и звук
     Doctor {
@@ -148,6 +154,7 @@ fn main() -> ExitCode {
             no_keep_alive,
             border,
             audio,
+            capture,
         } => run_record(RecordArgs {
             window,
             output,
@@ -158,6 +165,7 @@ fn main() -> ExitCode {
             keep_alive: !no_keep_alive,
             border,
             audio,
+            capture,
         }),
         Cmd::Doctor { codec } => run_doctor(&codec),
     }
@@ -234,6 +242,7 @@ struct RecordArgs {
     keep_alive: bool,
     border: bool,
     audio: bool,
+    capture: CaptureBackend,
 }
 
 /// Код выхода: 0, если записан хотя бы один кадр (в том числе когда окно закрылось посреди
@@ -311,6 +320,7 @@ fn run_record(a: RecordArgs) -> ExitCode {
         border: a.border,
         audio: a.audio,
         pid: target.pid,
+        backend: a.capture,
     };
     match record(opts, stop) {
         Ok(s) => {

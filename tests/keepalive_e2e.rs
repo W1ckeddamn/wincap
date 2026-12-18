@@ -5,14 +5,21 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use wincap::keepalive::KeepAlive;
+use wincap::keepalive::{KeepAlive, RETRY_WINDOW};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, GetWindowRect, IsIconic, IsZoomed, SW_MAXIMIZE, MSG, PostThreadMessageW, SW_MINIMIZE, SW_SHOWNOACTIVATE, ShowWindow,
-    TranslateMessage, WM_QUIT, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+    CHILDID_SELF, CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW,
+    EVENT_SYSTEM_MINIMIZESTART, GWL_STYLE, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, IsIconic, IsZoomed, MSG, OBJID_WINDOW, PostThreadMessageW, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_APP,
+    WM_QUIT, WS_EX_NOACTIVATE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW,
 };
+
+/// Thread message for the test window's loop: fire EVENT_SYSTEM_MINIMIZESTART from the window's
+/// own thread (the keep-alive hook listens to that thread only) without minimizing anything.
+const WM_FAKE_MINIMIZESTART: u32 = WM_APP + 1;
 use windows::core::w;
 
 struct TestWindow {
@@ -45,6 +52,15 @@ impl TestWindow {
             tx.send((hwnd.0 as isize, GetCurrentThreadId())).unwrap();
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if msg.hwnd.0.is_null() && msg.message == WM_FAKE_MINIMIZESTART {
+                    NotifyWinEvent(
+                        EVENT_SYSTEM_MINIMIZESTART,
+                        hwnd,
+                        OBJID_WINDOW.0,
+                        CHILDID_SELF as i32,
+                    );
+                    continue;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -89,6 +105,33 @@ impl TestWindow {
     fn iconic(&self) -> bool {
         // SAFETY: plain query on our own window.
         unsafe { IsIconic(self.h()).as_bool() }
+    }
+
+    /// The "minimize is starting" event, while the window is still NOT iconic: this is the race
+    /// where the asynchronous event is handled before the window actually becomes minimized.
+    fn fire_minimize_start_event(&self) {
+        // SAFETY: posts to our own window thread's queue.
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_FAKE_MINIMIZESTART, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Makes the window iconic WITHOUT a minimize event (WS_MINIMIZE is what IsIconic reports),
+    /// i.e. "the minimize completes later", with no second event that could restore it.
+    fn become_iconic_silently(&self) {
+        // SAFETY: style change on our own window.
+        unsafe {
+            let style = GetWindowLongPtrW(self.h(), GWL_STYLE);
+            SetWindowLongPtrW(self.h(), GWL_STYLE, style | WS_MINIMIZE.0 as isize);
+        }
+    }
+
+    fn clear_iconic_silently(&self) {
+        // SAFETY: style change on our own window.
+        unsafe {
+            let style = GetWindowLongPtrW(self.h(), GWL_STYLE);
+            SetWindowLongPtrW(self.h(), GWL_STYLE, style & !(WS_MINIMIZE.0 as isize));
+        }
     }
 }
 
@@ -200,4 +243,61 @@ fn maximized_window_comes_back_maximized_with_same_rect() {
     assert!(win.zoomed());
     assert_eq!(win.rect(), rect_before);
     assert_eq!(foreground(), fg_before);
+}
+
+#[test]
+fn minimize_completing_after_the_event_is_still_reverted() {
+    let win = TestWindow::new();
+    let ka = KeepAlive::start(win.hwnd).expect("start");
+
+    // Control: a silent "minimize" (no event) is not reverted by anything else.
+    win.become_iconic_silently();
+    settle();
+    assert!(win.iconic(), "without an event nothing restores the window");
+    win.clear_iconic_silently();
+    assert!(!win.iconic());
+
+    // Event first (window not iconic yet: plain restore has nothing to do), iconic 150 ms later.
+    win.fire_minimize_start_event();
+    thread::sleep(Duration::from_millis(150));
+    win.become_iconic_silently();
+    assert!(
+        wait_until(|| !win.iconic()),
+        "the retry must restore a window that became iconic after the event"
+    );
+    drop(ka);
+}
+
+#[test]
+fn retry_gives_up_after_its_window_and_respects_pause() {
+    let win = TestWindow::new();
+    let ka = KeepAlive::start(win.hwnd).expect("start");
+
+    // Iconic only after the retry window is over: left alone.
+    win.fire_minimize_start_event();
+    thread::sleep(RETRY_WINDOW + Duration::from_millis(300));
+    win.become_iconic_silently();
+    settle();
+    assert!(win.iconic(), "retries must stop after RETRY_WINDOW");
+    win.clear_iconic_silently();
+
+    // Paused right after the event: the pending retry is dropped.
+    win.fire_minimize_start_event();
+    thread::sleep(Duration::from_millis(30));
+    ka.set_paused(true);
+    thread::sleep(Duration::from_millis(100));
+    win.become_iconic_silently();
+    settle();
+    assert!(win.iconic(), "paused: a pending retry must not restore");
+    win.clear_iconic_silently();
+    ka.set_paused(false);
+
+    // Dropped right after the event: no retry outlives the keep-alive.
+    win.fire_minimize_start_event();
+    thread::sleep(Duration::from_millis(30));
+    drop(ka);
+    win.become_iconic_silently();
+    settle();
+    assert!(win.iconic(), "after drop: no retry");
+    win.clear_iconic_silently();
 }

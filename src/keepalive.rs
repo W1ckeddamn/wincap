@@ -34,12 +34,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, GetWindowThreadProcessId, HWND_BOTTOM,
     IsIconic, IsWindow, KillTimer, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
     PostThreadMessageW, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_HOTKEY, WM_QUIT,
-    WM_TIMER,
+    SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_APP, WM_HOTKEY,
+    WM_QUIT, WM_TIMER,
 };
 
 const HOTKEY_ID: i32 = 0x7C01;
 const VK_P: u32 = 0x50;
+/// Сообщение потоку защиты из `set_paused(true)`: снять отложенную перепроверку сразу, даже
+/// если пауза снимется раньше следующего срабатывания таймера.
+const WM_CANCEL_RETRY: u32 = WM_APP + 0x7C;
 
 /// Как часто перепроверять окно, если событие сворачивания пришло раньше, чем окно свернулось.
 pub const RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -169,8 +172,15 @@ impl KeepAlive {
         self.paused.load(Ordering::SeqCst)
     }
 
+    /// Пауза отменяет и ожидающую перепроверку: снятая сразу же пауза её не возобновит.
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
+        if paused {
+            // SAFETY: ставит сообщение в очередь потока защиты; если его уже нет — ошибка.
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_CANCEL_RETRY, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     /// `false`, если `Ctrl+Alt+P` не удалось зарегистрировать (занята другой программой).
@@ -380,7 +390,17 @@ fn run_loop(
     loop {
         // SAFETY: `msg` валиден; 0 означает WM_QUIT, -1 ошибку.
         let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if r.0 <= 0 {
+        if r.0 == -1 {
+            // С верными аргументами не случается; повторять вызов бессмысленно (цикл
+            // крутился бы вхолостую), поэтому защита останавливается, но не молча.
+            let e = windows::core::Error::from_thread();
+            let _ = writeln!(
+                std::io::stderr(),
+                "Предупреждение: защита от сворачивания остановлена: ошибка очереди сообщений: {e}."
+            );
+            break;
+        }
+        if r.0 == 0 {
             break;
         }
         if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID {
@@ -393,6 +413,12 @@ fn run_loop(
                 });
             }
             report_pause(now_paused);
+        } else if msg.message == WM_CANCEL_RETRY && msg.hwnd.0.is_null() {
+            STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    cancel_retry(state);
+                }
+            });
         } else if msg.message == WM_TIMER && msg.hwnd.0.is_null() {
             let timer = msg.wParam.0;
             STATE.with(|cell| {

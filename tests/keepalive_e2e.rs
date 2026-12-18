@@ -36,7 +36,7 @@ impl TestWindow {
             let hwnd = CreateWindowExW(
                 WS_EX_NOACTIVATE,
                 w!("STATIC"),
-                w!("wincap keepalive test"),
+                w!("wincap: тест защиты от сворачивания"),
                 WS_OVERLAPPEDWINDOW,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -304,6 +304,20 @@ fn retry_gives_up_after_its_window_and_respects_pause() {
     assert!(win.iconic(), "paused: a pending retry must not restore");
     win.clear_iconic_silently();
     ka.set_paused(false);
+
+    // Paused and unpaused again within one retry tick: the pending retry is still dropped.
+    win.fire_minimize_start_event();
+    thread::sleep(Duration::from_millis(30));
+    ka.set_paused(true);
+    ka.set_paused(false);
+    thread::sleep(Duration::from_millis(100));
+    win.become_iconic_silently();
+    settle();
+    assert!(
+        win.iconic(),
+        "a pause, even a brief one, must cancel the pending retry"
+    );
+    win.clear_iconic_silently();
 
     // Dropped right after the event: no retry outlives the keep-alive.
     win.fire_minimize_start_event();

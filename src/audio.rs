@@ -35,7 +35,7 @@ impl SampleSource for procear::Capture {
 }
 
 /// Итог записи звука.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSummary {
     /// Число непустых блоков.
     pub blocks: u64,
@@ -43,6 +43,10 @@ pub struct AudioSummary {
     pub samples: u64,
     /// Момент чтения первого непустого блока.
     pub first_block_at: Option<Instant>,
+    /// Был хотя бы один ненулевой сэмпл (иначе дорожка — цифровая тишина).
+    pub nonzero: bool,
+    /// Чтение упало посреди записи: записан звук до этого момента.
+    pub read_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -198,12 +202,18 @@ fn record_loop<S: SampleSource>(
         blocks: 0,
         samples: 0,
         first_block_at: None,
+        nonzero: false,
+        read_error: None,
     };
     let mut write_err = None;
     while !stop.load(Ordering::SeqCst) {
         // Ошибка чтения заканчивает запись, но не теряет записанное.
-        let Ok(block) = src.read(READ_TIMEOUT_MS) else {
-            break;
+        let block = match src.read(READ_TIMEOUT_MS) {
+            Ok(b) => b,
+            Err(e) => {
+                sum.read_error = Some(e);
+                break;
+            }
         };
         if block.is_empty() {
             continue;
@@ -211,6 +221,9 @@ fn record_loop<S: SampleSource>(
         sum.first_block_at.get_or_insert_with(Instant::now);
         sum.blocks += 1;
         sum.samples += block.len() as u64;
+        if !sum.nonzero {
+            sum.nonzero = block.iter().any(|&x| x != 0.0);
+        }
         if let Some(e) = block.iter().find_map(|&s| writer.write_sample(s).err()) {
             write_err = Some(wav_err(e));
             break;

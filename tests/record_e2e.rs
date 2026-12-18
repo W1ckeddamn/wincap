@@ -1085,6 +1085,7 @@ fn sound_onset_and_peak(t: &Tools, file: &Path, start: f64) -> (f64, f64) {
 }
 
 /// A quiet looping 440 Hz tone played by this test process (PlaySound), stopped on drop.
+/// NOTE: it is audible on the default output device (about -26 dBFS) while a tone test runs.
 struct Tone {
     _wav: Vec<u8>,
 }
@@ -1231,8 +1232,13 @@ fn audio_flag_on_silent_window() {
         assert!(ready_line(&stdout).ends_with(", без звука (звука не было)."));
         assert!(probe_audio(&t, &files.out).is_none());
     } else {
-        assert!(stdout.contains("Звук записан и склеен"), "{stdout}");
-        assert!(ready_line(&stdout).ends_with(", со звуком."), "{stdout}");
+        // All-zero track: still muxed, but reported as silent (Ruling F2).
+        assert!(stdout.contains("Склеиваю видео и звук"), "{stdout}");
+        assert!(stdout.contains("дорожка беззвучная"), "{stdout}");
+        assert!(
+            ready_line(&stdout).ends_with(", звук беззвучный."),
+            "{stdout}"
+        );
         assert_silent_track_like_video(&t, &files.out, p.duration);
     }
 }
@@ -1297,8 +1303,8 @@ fn audio_for_missing_process_keeps_video() {
         AudioOutcome::Failed | AudioOutcome::NoSound => {
             assert!(probe_audio(&t, &files.out).is_none());
         }
-        AudioOutcome::Muxed => assert_silent_track_like_video(&t, &files.out, p.duration),
-        AudioOutcome::Off => panic!("--audio was requested"),
+        AudioOutcome::Silent => assert_silent_track_like_video(&t, &files.out, p.duration),
+        other => panic!("unexpected for a missing process: {other:?}"),
     }
 }
 
@@ -1337,7 +1343,14 @@ fn stop_flag_with_audio_finalises_file() {
     let p = probe(&t, &files.out);
     assert_eq!(u64::from(p.frames), summary.frames);
     assert_near(p.duration, summary.seconds, 0.1, "duration");
-    if summary.audio == AudioOutcome::Muxed {
+    assert!(
+        matches!(
+            summary.audio,
+            AudioOutcome::Silent | AudioOutcome::NoSound | AudioOutcome::Failed
+        ),
+        "silent process: {summary:?}"
+    );
+    if summary.audio == AudioOutcome::Silent {
         assert_silent_track_like_video(&t, &files.out, p.duration);
     }
     assert_decodes_cleanly(&t, &files.out);
@@ -1369,6 +1382,7 @@ fn console_break_with_audio_cleans_up() {
     assert_decodes_cleanly(&t, &files.out);
 }
 
+/// Plays an audible 440 Hz tone for about 3 s (see `Tone`).
 /// A real sound through the real WASAPI path: the tone starts about 1 s after the video, so the
 /// audio must start about 1 s into the file and last until the end of the video. The output
 /// name has a space and Cyrillic letters and the file exists beforehand.
@@ -1428,6 +1442,7 @@ fn audio_tone_is_recorded_and_muxed() {
     assert_decodes_cleanly(&t, &files.out);
 }
 
+/// Plays an audible 440 Hz tone for about 2 s (see `Tone`).
 /// ffmpeg cannot write the final file (unknown extension), after the video temp is complete:
 /// the video becomes -o and the audio stays next to it as `<out>.wav`.
 #[test]
@@ -1446,9 +1461,9 @@ fn audio_mux_failure_keeps_video_and_wav() {
         return;
     }
     assert!(stderr.contains("ffmpeg не смог склеить"), "{stderr}");
-    assert!(stderr.contains("Видео сохранено без звука"), "{stderr}");
+    assert!(stderr.contains("Видео без звука"), "{stderr}");
     assert!(
-        ready_line(&stdout).ends_with(", без звука (звук не записан)."),
+        ready_line(&stdout).ends_with(", звук не склеен."),
         "{stdout}"
     );
     files.assert_no_temp_files();
@@ -1494,5 +1509,31 @@ fn record_again_after_audio_in_same_process() {
         assert_eq!(summary.audio == AudioOutcome::Off, !audio);
         files.assert_no_temp_files();
         assert_eq!(u64::from(probe(&t, &files.out).frames), summary.frames);
+    }
+}
+
+/// The window closes mid-recording with --audio: the single cleanup path still stops the audio,
+/// muxes, and leaves a valid -o without temp files.
+#[test]
+fn closing_window_mid_recording_with_audio_finalises_file() {
+    let t = tools_or_skip!();
+    let _lock = audio_lock();
+    let win = TestWindow::new("closeaudio");
+    let files = AudioOut::new("closeaudio.mp4");
+    let mut rec = spawn(audio_cmd(&win, &files.out, "10"));
+    rec.wait_started();
+    thread::sleep(Duration::from_millis(1500));
+    win.close();
+    let (code, stdout, stderr) = rec.finish_code(Duration::from_secs(10));
+    assert_eq!(code, Some(0), "frames were written: exit code 0");
+    assert!(stdout.contains("Окно закрыто"), "{stdout}");
+    files.assert_no_temp_files();
+    assert!(!files.kept_wav.exists());
+    let p = probe(&t, &files.out);
+    assert_near(p.duration, 1.5, 0.4, "duration");
+    assert_decodes_cleanly(&t, &files.out);
+    if !audio_unavailable(&stderr) && ready_line(&stdout).ends_with(", звук беззвучный.")
+    {
+        assert_silent_track_like_video(&t, &files.out, p.duration);
     }
 }

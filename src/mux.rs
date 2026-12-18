@@ -59,7 +59,11 @@ pub fn build_mux_args(video: &Path, audio: &Path, offset_secs: f64, output: &Pat
         args.push("-ss".into());
         args.push(format!("{:.3}", -offset_secs));
     }
+    // hound пишет длину данных WAV в u32: f32-стерео 48 кГц переполняет её примерно через
+    // 3,1 ч, и без `-ignore_length` ffmpeg прочитал бы мусорную длину (звук стал бы тишиной).
     args.extend([
+        "-ignore_length".into(),
+        "1".into(),
         "-i".into(),
         audio.to_string_lossy().into_owned(),
         "-map".into(),

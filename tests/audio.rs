@@ -107,6 +107,8 @@ fn writes_wav_with_all_samples() {
     wait_taken(&taken, n);
     let s = rec.stop().unwrap();
     assert_eq!((s.blocks, s.samples), (3, 12));
+    assert!(s.nonzero);
+    assert_eq!(s.read_error, None);
     let r = hound::WavReader::open(t.path()).unwrap();
     let spec = r.spec();
     assert_eq!(spec.channels, 2);
@@ -129,6 +131,7 @@ fn no_blocks_gives_empty_summary() {
     let s = rec.stop().unwrap();
     assert_eq!((s.blocks, s.samples), (0, 0));
     assert!(s.first_block_at.is_none());
+    assert!(!s.nonzero);
     assert_eq!(hound::WavReader::open(t.path()).unwrap().len(), 0);
 }
 
@@ -211,7 +214,30 @@ fn read_error_keeps_wav_valid() {
     wait_taken(&failed, 1);
     let s = rec.stop().unwrap();
     assert_eq!((s.blocks, s.samples), (1, 4));
+    assert_eq!(s.read_error.as_deref(), Some("сбой"));
     assert_eq!(read_back(t.path()), expected(&[(0.1, 4)]));
+}
+
+#[test]
+fn all_zero_blocks_are_not_nonzero() {
+    let t = Tmp::new("zeros.wav");
+    let (make, taken, n) = fake(blocks(vec![vec![0.0; 4], vec![-0.0; 4]]));
+    let rec = AudioRecorder::start_with(make, t.path()).unwrap();
+    wait_taken(&taken, n);
+    let s = rec.stop().unwrap();
+    assert_eq!(s.blocks, 2);
+    assert!(!s.nonzero, "digital silence only");
+}
+
+#[test]
+fn one_nonzero_sample_makes_the_track_nonzero() {
+    let t = Tmp::new("onenz.wav");
+    let mut b = vec![0.0; 6];
+    b[5] = 1e-6;
+    let (make, taken, n) = fake(blocks(vec![vec![0.0; 4], b]));
+    let rec = AudioRecorder::start_with(make, t.path()).unwrap();
+    wait_taken(&taken, n);
+    assert!(rec.stop().unwrap().nonzero);
 }
 
 #[test]

@@ -23,9 +23,8 @@ fn args_use_itsoffset_for_late_audio() {
     );
     let i = pos(&a, "-itsoffset");
     assert_eq!(a[i + 1], "0.500");
-    // смещение стоит прямо перед аудиовходом (вторым -i)
-    assert_eq!(a[i + 2], "-i");
-    assert_eq!(a[i + 3], "a.wav");
+    // смещение стоит прямо перед аудиовходом (вторым -i) и его -ignore_length
+    assert_eq!(s(&a[i + 2..i + 6]), ["-ignore_length", "1", "-i", "a.wav"]);
     assert!(!a.contains(&"-ss".to_string()));
 }
 
@@ -39,8 +38,7 @@ fn args_trim_start_for_early_audio() {
     );
     let i = pos(&a, "-ss");
     assert_eq!(a[i + 1], "1.250");
-    assert_eq!(a[i + 2], "-i");
-    assert_eq!(a[i + 3], "a.wav");
+    assert_eq!(s(&a[i + 2..i + 6]), ["-ignore_length", "1", "-i", "a.wav"]);
     assert!(!a.contains(&"-itsoffset".to_string()));
 }
 
@@ -71,6 +69,9 @@ fn args_map_and_codecs() {
             "error",
             "-i",
             "v.mp4",
+            // длина data в заголовке WAV (u32) переполняется на ~3,1 ч: читать до конца файла
+            "-ignore_length",
+            "1",
             "-i",
             "a.wav",
             "-map",

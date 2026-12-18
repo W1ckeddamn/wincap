@@ -9,11 +9,16 @@
 //!
 //! Видео не теряется ни на одном пути: при сбое склейки временное видео заменяет `-o` (даже
 //! если `ffmpeg` уже затёр или недописал `-o`), а звук остаётся рядом как `<выход>.wav`.
+//! Если поток звука не завершился вовремя (`AudioError::Thread`), WAV может быть ещё открыт и
+//! недописан: он не склеивается и не трогается, а остаётся на месте как `<выход>.audio.tmp.wav`.
+//! Если переименовать временное видео в `-o` не удалось, оно остаётся под временным именем, и
+//! итог сообщает этот путь (запись не считается успешной).
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::audio::{AudioError, AudioRecorder, AudioSummary, compute_offset};
 use crate::mux::{MuxError, temp_paths};
@@ -22,6 +27,11 @@ use crate::mux::{MuxError, temp_paths};
 /// звука» без зависимости от версии Windows). В справке и README не упоминается.
 const FAIL_FOR_TEST_ENV: &str = "WINCAP_AUDIO_FAIL_FOR_TEST";
 
+/// Сколько раз пробовать переименовать файл (антивирус или индексатор может ненадолго держать
+/// только что закрытый файл) и пауза между попытками.
+const RENAME_ATTEMPTS: u32 = 5;
+const RENAME_PAUSE: Duration = Duration::from_millis(100);
+
 /// Итог звука в записи.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioOutcome {
@@ -29,10 +39,22 @@ pub enum AudioOutcome {
     Off,
     /// Звук записан и склеен с видео в `-o`.
     Muxed,
-    /// Приложение не отдало ни одного блока звука: `-o` — видео без звука.
+    /// Звук склеен, но в нём только нули: приложение ничего не воспроизводило.
+    Silent,
+    /// Приложение не отдало ни одного блока звука: `-o` — видео без звуковой дорожки.
     NoSound,
-    /// Звук не записан или не склеен; видео сохранено в `-o`.
+    /// Звук не записан (старт не удался); видео сохранено.
     Failed,
+    /// Звук записан, но не склеен (сбой склейки или потока звука); видео сохранено, звук рядом.
+    NotMuxed,
+}
+
+/// Итог [`AudioSession::finish`]: что со звуком и где в итоге лежит видео.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFinish {
+    pub outcome: AudioOutcome,
+    /// `-o`, если всё на месте; временное видео, если переименовать его не удалось.
+    pub video: PathBuf,
 }
 
 /// Куда писать видео и (с `--audio`) временный WAV. Без `--audio` видео идёт прямо в `-o`.
@@ -53,17 +75,18 @@ pub fn kept_wav_path(output: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Итог по результату записи звука (`None` — звук не записан: не стартовал или остановился с
-/// ошибкой) и склейки (`None` — склейка не выполнялась).
+/// Итог по результату записи звука (`None` — звук не записан: старт не удался) и склейки
+/// (`None` — склейка не выполнялась).
 pub fn decide_outcome(
-    summary: Option<AudioSummary>,
+    summary: Option<&AudioSummary>,
     mux: Option<&Result<(), MuxError>>,
 ) -> AudioOutcome {
     match (summary, mux) {
         (None, _) => AudioOutcome::Failed,
         (Some(s), _) if s.blocks == 0 => AudioOutcome::NoSound,
+        (Some(s), Some(Ok(()))) if !s.nonzero => AudioOutcome::Silent,
         (Some(_), Some(Ok(()))) => AudioOutcome::Muxed,
-        (Some(_), Some(Err(_)) | None) => AudioOutcome::Failed,
+        (Some(_), Some(Err(_)) | None) => AudioOutcome::NotMuxed,
     }
 }
 
@@ -90,11 +113,22 @@ fn hold_process_mta() {
 
 /// Заменяет `to` файлом `from`. `rename` в Windows заменяет существующий файл; если не вышло
 /// (например, `to` недописан и помечен только для чтения), удаляем `to` и пробуем ещё раз.
+/// До [`RENAME_ATTEMPTS`] попыток с паузой: только что закрытый файл может быть ненадолго занят.
 fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
-    fs::rename(from, to).or_else(|_| {
-        let _ = fs::remove_file(to);
-        fs::rename(from, to)
-    })
+    let mut attempt = 1;
+    loop {
+        let r = fs::rename(from, to).or_else(|_| {
+            let _ = fs::remove_file(to);
+            fs::rename(from, to)
+        });
+        match r {
+            Err(_) if attempt < RENAME_ATTEMPTS => {
+                attempt += 1;
+                thread::sleep(RENAME_PAUSE);
+            }
+            other => return other,
+        }
+    }
 }
 
 fn remove_if_exists(path: &Path) {
@@ -129,6 +163,8 @@ pub struct AudioSession {
     /// `Encoder` запущен: временное видео наше (а не остаток прошлого запуска).
     video_started: bool,
     done: bool,
+    /// Перенос временного видео в `-o` (шов для тестов).
+    place: fn(&Path, &Path) -> io::Result<()>,
 }
 
 impl AudioSession {
@@ -141,6 +177,7 @@ impl AudioSession {
             recorder: None,
             video_started: false,
             done: false,
+            place: replace_file,
         }
     }
 
@@ -190,10 +227,11 @@ impl AudioSession {
         }
     }
 
-    /// Временное видео становится `-o`. `false` (с сообщением), если переименовать не вышло.
-    fn place_video(&self) -> bool {
-        match replace_file(&self.video_tmp, &self.output) {
-            Ok(()) => true,
+    /// Временное видео становится `-o`. Возвращает, где видео в итоге лежит: `-o` или (с
+    /// сообщением) временный файл, если переименовать не вышло.
+    fn place_video(&self) -> PathBuf {
+        match (self.place)(&self.video_tmp, &self.output) {
+            Ok(()) => self.output.clone(),
             Err(e) => {
                 eprintln!(
                     "Ошибка: не удалось переименовать «{}» в «{}»: {e}. Видео осталось в «{}».",
@@ -201,7 +239,7 @@ impl AudioSession {
                     self.output.display(),
                     self.video_tmp.display()
                 );
-                false
+                self.video_tmp.clone()
             }
         }
     }
@@ -229,71 +267,87 @@ impl AudioSession {
         mut self,
         video_first_frame: Instant,
         mux: impl FnOnce(&Path, &Path, f64, &Path) -> Result<(), MuxError>,
-    ) -> AudioOutcome {
+    ) -> AudioFinish {
         self.done = true;
-        let out = self.output.display().to_string();
+        let done = |outcome, video| AudioFinish { outcome, video };
         match self.stop_audio() {
             Stopped::NotRecorded => {
                 // Сбой старта уже объяснён одной строкой.
-                self.place_video();
-                AudioOutcome::Failed
+                done(AudioOutcome::Failed, self.place_video())
             }
             Stopped::Unusable(e) => {
-                self.place_video();
+                let video = self.place_video();
                 eprintln!(
-                    "Предупреждение: {e}; звук не склеен. Видео сохранено без звука в «{out}»; \
-                     файл звука мог остаться недописанным: «{}».",
+                    "Предупреждение: {e}; звук не склеен. Видео без звука — «{}»; файл звука мог \
+                     остаться недописанным: «{}».",
+                    video.display(),
                     self.wav_tmp.display()
                 );
-                AudioOutcome::Failed
+                done(AudioOutcome::NotMuxed, video)
             }
             Stopped::Broken(e) => {
-                self.place_video();
+                let video = self.place_video();
                 let kept = self.keep_wav();
                 eprintln!(
-                    "Предупреждение: {e}. Видео сохранено без звука в «{out}», записанный звук \
-                     (возможно, неполный) — в «{}».",
+                    "Предупреждение: {e}. Видео без звука — «{}», записанный звук (возможно, \
+                     неполный) — «{}».",
+                    video.display(),
                     kept.display()
                 );
-                AudioOutcome::Failed
+                done(AudioOutcome::NotMuxed, video)
             }
             Stopped::Done(s) => {
+                if let Some(e) = &s.read_error {
+                    eprintln!(
+                        "Предупреждение: звук прервался: {e}; склеивается звук до этого момента."
+                    );
+                }
                 let mux_result = s.first_block_at.map(|first| {
                     let offset = finite_offset(compute_offset(video_first_frame, first));
+                    println!("Склеиваю видео и звук…");
                     mux(&self.video_tmp, &self.wav_tmp, offset, &self.output)
                 });
-                let outcome = decide_outcome(Some(s), mux_result.as_ref());
-                match outcome {
-                    AudioOutcome::Muxed => {
+                let outcome = decide_outcome(Some(&s), mux_result.as_ref());
+                let video = match outcome {
+                    AudioOutcome::Muxed | AudioOutcome::Silent => {
                         remove_if_exists(&self.video_tmp);
                         remove_if_exists(&self.wav_tmp);
-                        println!("Звук записан и склеен с видео.");
+                        if outcome == AudioOutcome::Muxed {
+                            println!("Звук записан и склеен с видео.");
+                        } else {
+                            println!(
+                                "Звук записан, но приложение ничего не воспроизводило (дорожка \
+                                 беззвучная)."
+                            );
+                        }
+                        self.output.clone()
                     }
                     AudioOutcome::NoSound => {
                         remove_if_exists(&self.wav_tmp);
-                        if self.place_video() {
-                            println!(
-                                "Звука не было: приложение ничего не воспроизводило, видео \
-                                 сохранено без звука."
-                            );
-                        }
+                        let video = self.place_video();
+                        println!(
+                            "Звука не было: приложение не отдало ни одного блока звука, видео без \
+                             звуковой дорожки."
+                        );
+                        video
                     }
                     _ => {
                         // ffmpeg мог недописать или уже затереть `-o` (`-y`): видео заменяет его.
-                        self.place_video();
+                        let video = self.place_video();
                         let kept = self.keep_wav();
-                        let why = match mux_result {
+                        let why = match &mux_result {
                             Some(Err(e)) => e.to_string(),
                             _ => "звук не удалось склеить с видео".into(),
                         };
                         eprintln!(
-                            "Предупреждение: {why}. Видео сохранено без звука в «{out}», звук — \
-                             в «{}».",
+                            "Предупреждение: {why}. Видео без звука — «{}», звук — «{}».",
+                            video.display(),
                             kept.display()
                         );
+                        video
                     }
-                }
-                outcome
+                };
+                done(outcome, video)
             }
         }
     }
@@ -308,7 +362,7 @@ impl AudioSession {
             remove_if_exists(&self.video_tmp);
         }
         if has_video {
-            self.place_video();
+            let _ = self.place_video();
         }
         match stopped {
             Stopped::NotRecorded => {}
@@ -358,6 +412,8 @@ mod tests {
             blocks,
             samples: blocks * 960,
             first_block_at: (blocks > 0).then(Instant::now),
+            nonzero: blocks > 0,
+            read_error: None,
         }
     }
 
@@ -391,23 +447,39 @@ mod tests {
     fn decide_outcome_rules() {
         let ok: Result<(), MuxError> = Ok(());
         let failed: Result<(), MuxError> = Err(MuxError::Failed(1));
-        // Звук не записан (сбой старта или остановки).
+        let silent = AudioSummary {
+            nonzero: false,
+            ..summary(3)
+        };
+        // Звук не записан (старт не удался).
         assert_eq!(decide_outcome(None, None), AudioOutcome::Failed);
         // Ни одного блока: склейка не нужна.
         assert_eq!(
-            decide_outcome(Some(summary(0)), None),
+            decide_outcome(Some(&summary(0)), None),
             AudioOutcome::NoSound
         );
         assert_eq!(
-            decide_outcome(Some(summary(3)), Some(&ok)),
+            decide_outcome(Some(&summary(3)), Some(&ok)),
             AudioOutcome::Muxed
         );
+        // Блоки были, но только нули: склеено, но дорожка беззвучная.
         assert_eq!(
-            decide_outcome(Some(summary(3)), Some(&failed)),
-            AudioOutcome::Failed
+            decide_outcome(Some(&silent), Some(&ok)),
+            AudioOutcome::Silent
+        );
+        assert_eq!(
+            decide_outcome(Some(&summary(3)), Some(&failed)),
+            AudioOutcome::NotMuxed
+        );
+        assert_eq!(
+            decide_outcome(Some(&silent), Some(&failed)),
+            AudioOutcome::NotMuxed
         );
         // Звук есть, а склейки не было (например, нет момента первого кадра): не склеено.
-        assert_eq!(decide_outcome(Some(summary(3)), None), AudioOutcome::Failed);
+        assert_eq!(
+            decide_outcome(Some(&summary(3)), None),
+            AudioOutcome::NotMuxed
+        );
     }
 
     #[test]
@@ -517,7 +589,7 @@ mod tests {
         let dir = Dir::new("muxed");
         let (s, out) = session(&dir, vec![vec![0.5; 960]], Duration::from_millis(5));
         let called = Cell::new(false);
-        let outcome = s.finish(Instant::now(), |v, a, off, o| {
+        let f = s.finish(Instant::now(), |v, a, off, o| {
             called.set(true);
             assert_eq!(
                 fs::read(v).unwrap(),
@@ -533,7 +605,8 @@ mod tests {
             Ok(())
         });
         assert!(called.get());
-        assert_eq!(outcome, AudioOutcome::Muxed);
+        assert_eq!(f.outcome, AudioOutcome::Muxed);
+        assert_eq!(f.video, out);
         assert_eq!(fs::read(&out).unwrap(), b"MUXED");
         assert_eq!(names(&dir), ["out file.mp4"]);
     }
@@ -543,12 +616,13 @@ mod tests {
         let dir = Dir::new("muxfail");
         let (s, out) = session(&dir, vec![vec![0.25; 960]], Duration::from_millis(5));
         fs::write(&out, b"OLD").unwrap();
-        let outcome = s.finish(Instant::now(), |_, _, _, o| {
+        let f = s.finish(Instant::now(), |_, _, _, o| {
             // ffmpeg with `-y` clobbered the old file and left a partial one.
             fs::write(o, b"PARTIAL").unwrap();
             Err(MuxError::Failed(1))
         });
-        assert_eq!(outcome, AudioOutcome::Failed);
+        assert_eq!(f.outcome, AudioOutcome::NotMuxed);
+        assert_eq!(f.video, out);
         assert_eq!(fs::read(&out).unwrap(), b"VIDEO", "the video replaces -o");
         assert_eq!(names(&dir), ["out file.mp4", "out file.mp4.wav"]);
         let samples: Vec<f32> = hound::WavReader::open(kept_wav_path(&out))
@@ -563,8 +637,8 @@ mod tests {
     fn no_blocks_skips_mux() {
         let dir = Dir::new("nosound");
         let (s, out) = session(&dir, Vec::new(), Duration::from_millis(5));
-        let outcome = s.finish(Instant::now(), |_, _, _, _| panic!("no mux without sound"));
-        assert_eq!(outcome, AudioOutcome::NoSound);
+        let f = s.finish(Instant::now(), |_, _, _, _| panic!("no mux without sound"));
+        assert_eq!(f.outcome, AudioOutcome::NoSound);
         assert_eq!(fs::read(&out).unwrap(), b"VIDEO");
         assert_eq!(names(&dir), ["out file.mp4"]);
     }
@@ -578,8 +652,8 @@ mod tests {
         assert!(!s.start_with(|_| Err(AudioError::Start("нет".into()))));
         s.video_started();
         fs::write(&video, b"VIDEO").unwrap();
-        let outcome = s.finish(Instant::now(), |_, _, _, _| panic!("no mux"));
-        assert_eq!(outcome, AudioOutcome::Failed);
+        let f = s.finish(Instant::now(), |_, _, _, _| panic!("no mux"));
+        assert_eq!(f.outcome, AudioOutcome::Failed);
         assert_eq!(fs::read(&out).unwrap(), b"VIDEO");
         assert_eq!(names(&dir), ["out file.mp4"]);
     }
@@ -589,10 +663,10 @@ mod tests {
         let dir = Dir::new("stuck");
         // One read takes longer than the 3 s join timeout of `AudioRecorder::stop`.
         let (s, out) = session(&dir, Vec::new(), Duration::from_secs(4));
-        let outcome = s.finish(Instant::now(), |_, _, _, _| {
+        let f = s.finish(Instant::now(), |_, _, _, _| {
             panic!("unusable WAV is not muxed")
         });
-        assert_eq!(outcome, AudioOutcome::Failed);
+        assert_eq!(f.outcome, AudioOutcome::NotMuxed);
         assert_eq!(fs::read(&out).unwrap(), b"VIDEO");
         // The WAV is neither muxed nor deleted: it is left at its temp path.
         assert!(names(&dir).contains(&"out file.mp4.audio.tmp.wav".to_string()));
@@ -631,5 +705,74 @@ mod tests {
         drop(s);
         assert!(!out.exists());
         assert_eq!(names(&dir), ["out file.mp4.video.tmp.mp4"]);
+    }
+
+    #[test]
+    fn all_zero_track_is_muxed_as_silent() {
+        let dir = Dir::new("silent");
+        let (s, out) = session(&dir, vec![vec![0.0; 960]; 3], Duration::from_millis(5));
+        let f = s.finish(Instant::now(), |_, _, _, o| {
+            fs::write(o, b"MUXED").unwrap();
+            Ok(())
+        });
+        assert_eq!(f.outcome, AudioOutcome::Silent);
+        assert_eq!(
+            fs::read(&out).unwrap(),
+            b"MUXED",
+            "a silent track is still muxed"
+        );
+        assert_eq!(names(&dir), ["out file.mp4"]);
+    }
+
+    #[test]
+    fn failed_placement_reports_the_temp_video() {
+        let dir = Dir::new("noplace");
+        let (mut s, out) = session(&dir, Vec::new(), Duration::from_millis(5));
+        s.place = |_, _| Err(io::Error::other("файл занят"));
+        let f = s.finish(Instant::now(), |_, _, _, _| panic!("no mux without sound"));
+        let video_tmp = plan_outputs(&out, true).0;
+        assert_eq!(f.video, video_tmp, "the real location of the video");
+        assert_eq!(fs::read(&video_tmp).unwrap(), b"VIDEO");
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn failed_placement_after_mux_failure_keeps_both() {
+        let dir = Dir::new("noplace2");
+        let (mut s, out) = session(&dir, vec![vec![0.5; 960]], Duration::from_millis(5));
+        s.place = |_, _| Err(io::Error::other("файл занят"));
+        let f = s.finish(Instant::now(), |_, _, _, _| Err(MuxError::Failed(1)));
+        assert_eq!(f.outcome, AudioOutcome::NotMuxed);
+        assert_eq!(f.video, plan_outputs(&out, true).0);
+        assert_eq!(
+            names(&dir),
+            ["out file.mp4.video.tmp.mp4", "out file.mp4.wav"]
+        );
+    }
+
+    #[test]
+    fn replace_file_retries_while_the_target_is_busy() {
+        let dir = Dir::new("retry");
+        let (from, to) = (dir.0.join("a"), dir.0.join("b"));
+        fs::write(&from, b"NEW").unwrap();
+        // `b` is open without sharing for ~250 ms: rename and delete fail until it is closed.
+        let busy = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .share_mode(0)
+                .open(&to)
+                .unwrap()
+        };
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(busy);
+        });
+        replace_file(&from, &to).expect("retried until the file was free");
+        release.join().unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"NEW");
+        assert!(!from.exists());
     }
 }

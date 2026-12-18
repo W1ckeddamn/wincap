@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 
 use wincap::capture::{AudioOutcome, CaptureError, RecordOptions, record};
 use wincap::encode::find_ffmpeg;
+use wincap::mux::temp_paths;
 use wincap::target::resolve_target;
 use wincap::windows::{filter_windows, list_windows};
 
@@ -176,14 +177,12 @@ fn run_record(a: RecordArgs) -> ExitCode {
 
     let stop = Arc::new(AtomicBool::new(false));
     let handler_stop = stop.clone();
+    let second_ctrl_c = second_ctrl_c_message(&a.output, a.audio);
     let on_ctrl_c = move || {
         if handler_stop.swap(true, Ordering::SeqCst) {
             // Второй Ctrl+C: остановка зависла (например, ffmpeg не отвечает). Выходим сразу;
             // труба ffmpeg закрывается вместе с процессом, и ffmpeg дописывает файл сам.
-            let _ = writeln!(
-                std::io::stderr(),
-                "Повторный Ctrl+C — выхожу немедленно, не дожидаясь ffmpeg."
-            );
+            let _ = writeln!(std::io::stderr(), "{second_ctrl_c}");
             std::process::exit(EXIT_SECOND_CTRL_C);
         }
     };
@@ -203,6 +202,17 @@ fn run_record(a: RecordArgs) -> ExitCode {
         a.output.display(),
         a.fps
     );
+    if a.audio
+        && target
+            .process
+            .eq_ignore_ascii_case("ApplicationFrameHost.exe")
+    {
+        eprintln!(
+            "Предупреждение: окно принадлежит ApplicationFrameHost.exe (приложение из Microsoft \
+             Store): звука самого приложения в записи не будет. Его звук можно записать отдельно \
+             procear по PID приложения."
+        );
+    }
 
     let opts = RecordOptions {
         hwnd: target.hwnd,
@@ -218,13 +228,18 @@ fn run_record(a: RecordArgs) -> ExitCode {
     };
     match record(opts, stop) {
         Ok(s) => {
-            // Без --audio строка не меняется.
-            let sound = match s.audio {
-                AudioOutcome::Off => "",
-                AudioOutcome::Muxed => ", со звуком",
-                AudioOutcome::NoSound => ", без звука (звука не было)",
-                AudioOutcome::Failed => ", без звука (звук не записан)",
-            };
+            let sound = audio_suffix(s.audio);
+            if s.video != a.output {
+                // Видео не удалось переименовать в -o: это не успех, путь — настоящий.
+                println!(
+                    "Записано: {} кадров, {:.1} с, но файл «{}» не создан: видео осталось в «{}»{sound}.",
+                    s.frames,
+                    s.seconds,
+                    a.output.display(),
+                    s.video.display()
+                );
+                return ExitCode::from(1);
+            }
             println!(
                 "Готово: {} кадров, {:.1} с, файл «{}»{sound}.",
                 s.frames,
@@ -244,9 +259,66 @@ fn run_record(a: RecordArgs) -> ExitCode {
     }
 }
 
+/// Хвост итоговой строки про звук; без --audio пустой (строка не меняется).
+fn audio_suffix(audio: AudioOutcome) -> &'static str {
+    match audio {
+        AudioOutcome::Off => "",
+        AudioOutcome::Muxed => ", со звуком",
+        AudioOutcome::Silent => ", звук беззвучный",
+        AudioOutcome::NoSound => ", без звука (звука не было)",
+        AudioOutcome::Failed => ", без звука (звук не записан)",
+        AudioOutcome::NotMuxed => ", звук не склеен",
+    }
+}
+
+/// Сообщение при повторном Ctrl+C; с --audio называет временные файлы, которые останутся.
+fn second_ctrl_c_message(output: &std::path::Path, audio: bool) -> String {
+    let mut m = String::from("Повторный Ctrl+C — выхожу немедленно, не дожидаясь ffmpeg.");
+    if audio {
+        let (video, wav) = temp_paths(output);
+        m.push_str(&format!(
+            " Временные файлы остаются: «{}» и «{}»; если склейка уже шла, ffmpeg может \
+             дописать «{}» в фоне.",
+            video.display(),
+            wav.display(),
+            output.display()
+        ));
+    }
+    m
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_duration;
+    use super::{AudioOutcome, audio_suffix, parse_duration, second_ctrl_c_message};
+    use std::path::Path;
+
+    #[test]
+    fn audio_suffixes_are_distinct_and_empty_when_off() {
+        use AudioOutcome::*;
+        let all = [Off, Muxed, Silent, NoSound, Failed, NotMuxed].map(audio_suffix);
+        assert_eq!(all[0], "");
+        assert_eq!(audio_suffix(Silent), ", звук беззвучный");
+        assert_eq!(audio_suffix(NotMuxed), ", звук не склеен");
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn second_ctrl_c_names_temp_files_only_with_audio() {
+        let out = Path::new(r"C:\з п\out.mp4");
+        let plain = second_ctrl_c_message(out, false);
+        assert_eq!(
+            plain,
+            "Повторный Ctrl+C — выхожу немедленно, не дожидаясь ffmpeg."
+        );
+        let audio = second_ctrl_c_message(out, true);
+        assert!(audio.contains(r"«C:\з п\out.mp4.video.tmp.mp4»"), "{audio}");
+        assert!(audio.contains(r"«C:\з п\out.mp4.audio.tmp.wav»"), "{audio}");
+    }
+
     use std::time::Duration;
 
     #[test]

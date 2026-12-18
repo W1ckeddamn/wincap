@@ -74,6 +74,9 @@ pub struct RecordSummary {
     pub black_warning: bool,
     /// Итог звука; `Off` без `--audio`.
     pub audio: AudioOutcome,
+    /// Где лежит записанное видео: `output`, а с `--audio` — временный файл, если переименовать
+    /// его в `output` не удалось.
+    pub video: PathBuf,
 }
 
 #[derive(Debug)]
@@ -551,18 +554,21 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     encoder.finish().map_err(encode_err)?;
     drop(keep_alive);
     // Видео дописано: остановить звук, склеить или применить правила сбоя.
-    let audio = match audio {
-        Some(a) => a.finish(started, |video, wav, offset, out| {
-            mux(&ffmpeg, video, wav, offset, out)
-        }),
-        None => AudioOutcome::Off,
+    let (audio, video) = match audio {
+        Some(a) => {
+            let f = a.finish(started, |video, wav, offset, out| {
+                mux(&ffmpeg, video, wav, offset, out)
+            });
+            (f.outcome, f.video)
+        }
+        None => (AudioOutcome::Off, opts.output.clone()),
     };
 
     if let Some(e) = capture_error {
         return Err(CaptureError::Capture(format!(
             "поток захвата остановился, а окно осталось открытым: {e}. Записанное ({frames} \
              кадров) сохранено в «{}».",
-            opts.output.display()
+            video.display()
         )));
     }
     if reason == StopReason::WindowClosed {
@@ -573,6 +579,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         seconds: frames as f64 / f64::from(opts.fps),
         black_warning,
         audio,
+        video,
     })
 }
 

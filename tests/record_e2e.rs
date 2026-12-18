@@ -2076,3 +2076,51 @@ fn split_works_with_vfr_and_each_piece_keeps_its_own_length() {
     assert!(a.frames >= 2 && b.frames >= 2, "{a:?} {b:?}");
     let _ = std::fs::remove_dir_all(files[0].parent().unwrap());
 }
+
+/// Measures how far the number of recorded audio samples drifts from wall-clock time while a
+/// tone plays. Not a regression test: it takes `WINCAP_DRIFT_SECS` seconds (default 120) and
+/// asserts nothing but "roughly sane". Run it with
+/// `cargo test --release --test record_e2e audio_clock_drift -- --ignored --nocapture`.
+#[test]
+#[ignore = "long measurement, plays a tone"]
+fn audio_clock_drift_measurement() {
+    use std::time::Instant;
+    use wincap::audio::AudioRecorder;
+    let _lock = audio_lock();
+    let secs: u64 = std::env::var("WINCAP_DRIFT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120);
+    let tone = tone_or_skip!();
+    let wav = std::env::temp_dir().join(format!("wincap-drift-{}.wav", std::process::id()));
+    let rec = match AudioRecorder::start(std::process::id(), &wav) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SKIP: process audio capture unavailable: {e}");
+            return;
+        }
+    };
+    let started = Instant::now();
+    let mut next_report = 30;
+    while started.elapsed() < Duration::from_secs(secs) {
+        thread::sleep(Duration::from_millis(500));
+        if started.elapsed().as_secs() >= next_report {
+            eprintln!("... {} s", next_report);
+            next_report += 30;
+        }
+    }
+    let wall = started.elapsed().as_secs_f64();
+    let summary = rec.stop().expect("stop");
+    drop(tone);
+    let audio_secs = summary.samples as f64 / 2.0 / 48_000.0;
+    let delta = audio_secs - wall;
+    eprintln!(
+        "DRIFT wall {wall:.3} s, audio {audio_secs:.3} s, delta {:+.1} ms ({:+.1} ppm), blocks {}",
+        delta * 1000.0,
+        delta / wall * 1e6,
+        summary.blocks
+    );
+    let _ = std::fs::remove_file(&wav);
+    assert!(summary.nonzero, "the tone was not captured");
+    assert!(delta.abs() < 1.0, "audio length off by {delta:.3} s");
+}

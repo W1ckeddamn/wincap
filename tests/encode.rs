@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use wincap::encode::{EncodeError, EncodeOptions, Encoder, build_args, find_ffmpeg};
+use wincap::encode::{
+    EncodeError, EncodeOptions, Encoder, build_args, find_ffmpeg, find_ffmpeg_in,
+};
 
 fn opts(width: u32, height: u32) -> EncodeOptions {
     EncodeOptions {
@@ -61,21 +63,60 @@ fn write_frame_rejects_wrong_length() {
 
 #[test]
 fn find_ffmpeg_honors_env_var() {
-    // Один тест на все проверки переменной окружения: тесты идут параллельно.
+    // Чистая функция: глобальное окружение процесса не трогаем.
     let dir = std::env::temp_dir();
     let fake = dir.join("wincap_fake_ffmpeg.exe");
     std::fs::write(&fake, b"").unwrap();
 
-    // SAFETY: других тестов, читающих эту переменную, в этом бинарнике нет.
-    unsafe { std::env::set_var("WINCAP_FFMPEG", &fake) };
-    assert_eq!(find_ffmpeg().unwrap(), fake);
+    let found = find_ffmpeg_in(Some(fake.clone().into_os_string()), None, None);
+    assert_eq!(found.unwrap(), fake);
 
+    // Заданная, но неверная переменная не откатывается на PATH.
     let missing = dir.join("wincap_no_such_ffmpeg.exe");
-    unsafe { std::env::set_var("WINCAP_FFMPEG", &missing) };
-    assert!(matches!(find_ffmpeg(), Err(EncodeError::FfmpegNotFound)));
+    let path_with_fake = std::env::join_paths([&dir]).unwrap();
+    let r = find_ffmpeg_in(
+        Some(missing.into_os_string()),
+        Some(&dir),
+        Some(path_with_fake),
+    );
+    assert!(matches!(r, Err(EncodeError::FfmpegNotFound)));
 
-    unsafe { std::env::remove_var("WINCAP_FFMPEG") };
+    // Без переменной ищется рядом с exe.
+    let exe_dir = dir.join("wincap_exe_dir_test");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    std::fs::write(exe_dir.join("ffmpeg.exe"), b"").unwrap();
+    let r = find_ffmpeg_in(None, Some(&exe_dir), None).unwrap();
+    assert_eq!(r, exe_dir.join("ffmpeg.exe"));
+
+    // И затем по PATH.
+    let path = std::env::join_paths([&exe_dir]).unwrap();
+    let r = find_ffmpeg_in(None, None, Some(path)).unwrap();
+    assert_eq!(r, exe_dir.join("ffmpeg.exe"));
+
+    assert!(matches!(
+        find_ffmpeg_in(None, None, None),
+        Err(EncodeError::FfmpegNotFound)
+    ));
+
     let _ = std::fs::remove_file(&fake);
+    let _ = std::fs::remove_dir_all(&exe_dir);
+}
+
+#[test]
+fn drop_without_finish_finalizes_file() {
+    let Ok(ffmpeg) = find_ffmpeg() else { return };
+    let mut o = opts(64, 64);
+    o.output = std::env::temp_dir().join("wincap_encode_drop.mp4");
+    let _ = std::fs::remove_file(&o.output);
+    {
+        let mut enc = Encoder::start(&ffmpeg, &o).expect("start");
+        for i in 0..5u8 {
+            enc.write_frame(&vec![i * 30; 64 * 64 * 4]).expect("write");
+        }
+    }
+    let len = std::fs::metadata(&o.output).expect("file").len();
+    assert!(len > 0);
+    let _ = std::fs::remove_file(&o.output);
 }
 
 #[test]

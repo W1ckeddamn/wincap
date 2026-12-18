@@ -1,8 +1,10 @@
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -48,7 +50,23 @@ impl std::error::Error for EncodeError {}
 /// Ищет ffmpeg: `WINCAP_FFMPEG` (если задана, то обязана указывать на существующий файл),
 /// затем каталог текущего exe, затем `PATH`.
 pub fn find_ffmpeg() -> Result<PathBuf, EncodeError> {
-    if let Some(v) = std::env::var_os("WINCAP_FFMPEG") {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf));
+    find_ffmpeg_in(
+        std::env::var_os("WINCAP_FFMPEG"),
+        exe_dir.as_deref(),
+        std::env::var_os("PATH"),
+    )
+}
+
+/// Чистая часть поиска: окружение передаётся аргументами.
+pub fn find_ffmpeg_in(
+    env_value: Option<OsString>,
+    exe_dir: Option<&Path>,
+    path_var: Option<OsString>,
+) -> Result<PathBuf, EncodeError> {
+    if let Some(v) = env_value {
         let p = PathBuf::from(v);
         return if p.is_file() {
             Ok(p)
@@ -56,16 +74,13 @@ pub fn find_ffmpeg() -> Result<PathBuf, EncodeError> {
             Err(EncodeError::FfmpegNotFound)
         };
     }
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(Path::to_path_buf))
-    {
+    if let Some(dir) = exe_dir {
         let p = dir.join("ffmpeg.exe");
         if p.is_file() {
             return Ok(p);
         }
     }
-    if let Some(path) = std::env::var_os("PATH") {
+    if let Some(path) = path_var {
         for dir in std::env::split_paths(&path) {
             let p = dir.join("ffmpeg.exe");
             if p.is_file() {
@@ -109,7 +124,7 @@ pub fn build_args(o: &EncodeOptions) -> Vec<String> {
 }
 
 pub struct Encoder {
-    child: Child,
+    child: Option<Child>,
     stdin: Option<ChildStdin>,
     frame_len: usize,
 }
@@ -126,7 +141,7 @@ impl Encoder {
             .map_err(EncodeError::Pipe)?;
         let stdin = child.stdin.take();
         Ok(Encoder {
-            child,
+            child: Some(child),
             stdin,
             frame_len: o.width as usize * o.height as usize * 4,
         })
@@ -147,11 +162,38 @@ impl Encoder {
 
     pub fn finish(mut self) -> Result<(), EncodeError> {
         drop(self.stdin.take());
-        let status = self.child.wait().map_err(EncodeError::Pipe)?;
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        let status = child.wait().map_err(EncodeError::Pipe)?;
         if status.success() {
             Ok(())
         } else {
             Err(EncodeError::FfmpegFailed(status.code().unwrap_or(-1)))
+        }
+    }
+}
+
+impl Drop for Encoder {
+    /// Если `finish` не вызывался: закрыть stdin, дать ffmpeg дописать файл, затем убить.
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+            }
         }
     }
 }

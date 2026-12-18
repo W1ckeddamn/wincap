@@ -163,7 +163,7 @@ pub struct Encoder {
 /// Пересылает сообщения ffmpeg (`-loglevel error`, то есть только ошибки) в наш stderr с
 /// префиксом. Отдельный поток читает трубу до конца, поэтому ffmpeg не может заблокироваться
 /// на записи в stderr. Труба, а не наследование: ffmpeg запущен без консоли (`CREATE_NO_WINDOW`).
-fn forward_stderr(pipe: ChildStderr) -> Option<JoinHandle<()>> {
+pub(crate) fn forward_stderr(pipe: ChildStderr) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("wincap-ffmpeg-stderr".into())
         .spawn(move || {

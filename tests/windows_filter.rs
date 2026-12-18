@@ -2,7 +2,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use wincap::windows::{WindowInfo, filter_windows, list_windows};
+use wincap::windows::{WindowInfo, filter_windows, list_windows, windows_json};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -177,4 +177,22 @@ fn minimized_window_that_restores_maximized_lists_its_maximized_size() {
         (maximized.width, maximized.height),
         "a minimized window that restores maximized lists its maximized size"
     );
+}
+
+#[test]
+fn windows_json_escapes_text_and_keeps_every_field() {
+    let w = WindowInfo {
+        hwnd: 10,
+        pid: 7,
+        process: "a.exe".into(),
+        title: "кавычки \" и \\ слеши\nи перенос".into(),
+        width: 640,
+        height: 480,
+        minimized: true,
+    };
+    let v: serde_json::Value = serde_json::from_str(&windows_json(&[&w])).unwrap();
+    assert_eq!(v[0]["title"], w.title.as_str());
+    assert_eq!(v[0]["hwnd"], 10);
+    assert_eq!(v[0]["minimized"], true);
+    assert_eq!(windows_json(&[]), "[]");
 }

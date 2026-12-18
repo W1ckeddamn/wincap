@@ -289,3 +289,60 @@ fn capture_flag_accepts_every_mode() {
         );
     }
 }
+
+#[test]
+fn list_json_is_an_array_of_window_objects() {
+    let out = wincap().args(["list", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    let arr = v.as_array().expect("an array");
+    for w in arr {
+        for key in [
+            "hwnd",
+            "pid",
+            "process",
+            "title",
+            "width",
+            "height",
+            "minimized",
+        ] {
+            assert!(w.get(key).is_some(), "missing {key} in {w}");
+        }
+        assert!(w["minimized"].is_boolean() && w["pid"].is_u64());
+    }
+}
+
+#[test]
+fn list_json_without_matches_is_an_empty_array_not_a_sentence() {
+    let out = wincap()
+        .args(["list", "--json", "wincap-нет-такого-окна-7f3a9c"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
+}
+
+#[test]
+fn doctor_json_reports_failures_and_keeps_the_exit_code() {
+    let out = wincap()
+        .args(["doctor", "--json"])
+        .env("WINCAP_FFMPEG", "Z:\\нет\\ffmpeg.exe")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(v["ok"], false);
+    let checks = v["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["status"] == "fail" && c["name"] == "ffmpeg")
+    );
+    // A failing check carries a hint; the ordering of keys is stable.
+    let ffmpeg = checks.iter().find(|c| c["name"] == "ffmpeg").unwrap();
+    assert!(ffmpeg["hint"].is_string(), "{ffmpeg}");
+    assert_eq!(
+        ffmpeg.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["name", "status", "detail", "hint"]
+    );
+}

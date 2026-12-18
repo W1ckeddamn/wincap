@@ -14,6 +14,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
+/// Окна как JSON-массив (`list --json`): по объекту на окно, текст как есть, без «Ничего не
+/// найдено» — пустой список это `[]`.
+pub fn windows_json(windows: &[&WindowInfo]) -> String {
+    let items: Vec<serde_json::Value> = windows
+        .iter()
+        .map(|w| {
+            serde_json::json!({
+                "hwnd": w.hwnd,
+                "pid": w.pid,
+                "process": w.process,
+                "title": w.title,
+                "width": w.width,
+                "height": w.height,
+                "minimized": w.minimized,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowInfo {
     // `width`/`height`: видимые границы окна в физических пикселях (как в кадре WGC, если

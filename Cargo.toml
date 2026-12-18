@@ -14,6 +14,7 @@ windows = { version = "0.101.0", features = ["Graphics_Capture", "Wdk_System_Sys
 windows-capture = "2.0.1"
 procear = { git = "https://github.com/W1ckeddamn/procear", rev = "85b29972dad84cc73d274a713e7badb285e716b6", default-features = false, features = ["wav"] }
 hound = "3.5.1"
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [lib]
 name = "wincap"

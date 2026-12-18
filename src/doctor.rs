@@ -42,6 +42,27 @@ pub struct Check {
     pub hint: Option<String>,
 }
 
+/// Результат проверок как JSON (`doctor --json`): `ok` — нет ни одного FAIL (то же, что код
+/// выхода 0), `checks` — по объекту на проверку, `hint` — `null`, если подсказки нет.
+pub fn checks_json(checks: &[Check]) -> String {
+    let status = |s: Status| match s {
+        Status::Ok => "ok",
+        Status::Warn => "warn",
+        Status::Fail => "fail",
+        Status::Skip => "skip",
+    };
+    serde_json::json!({
+        "ok": !checks.iter().any(|c| c.status == Status::Fail),
+        "checks": checks.iter().map(|c| serde_json::json!({
+            "name": c.name,
+            "status": status(c.status),
+            "detail": c.detail,
+            "hint": c.hint,
+        })).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
 /// Отступ строки с подсказкой: под текстом проверки, после метки `[ OK ] `.
 const HINT_INDENT: &str = "       ";
 

@@ -38,6 +38,9 @@ enum Cmd {
     List {
         /// Подстрока заголовка или имени процесса
         filter: Option<String>,
+        /// Вывести JSON-массив вместо текста (для скриптов)
+        #[arg(long)]
+        json: bool,
     },
     /// Записать окно в видеофайл (картинка; звук приложения — с --audio)
     Record {
@@ -100,6 +103,10 @@ enum Cmd {
         /// Видеокодек ffmpeg, который проверить (как у record --codec)
         #[arg(long, default_value = DEFAULT_CODEC)]
         codec: String,
+        /// Вывести результат проверок JSON-объектом вместо текста (для скриптов); код выхода
+        /// тот же
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -180,7 +187,7 @@ fn main() -> ExitCode {
         }
     };
     match cli.cmd {
-        Cmd::List { filter } => run_list(filter.as_deref().unwrap_or("")),
+        Cmd::List { filter, json } => run_list(filter.as_deref().unwrap_or(""), json),
         Cmd::Record {
             window,
             output,
@@ -216,7 +223,7 @@ fn main() -> ExitCode {
             wait,
             cursor: !no_cursor,
         }),
-        Cmd::Doctor { codec } => run_doctor(&codec),
+        Cmd::Doctor { codec, json } => run_doctor(&codec, json),
     }
 }
 
@@ -237,15 +244,19 @@ fn default_output() -> PathBuf {
 
 /// `doctor`: по строке на проверку и итог; код выхода 1, если есть хоть один FAIL.
 /// Закрытый stdout — не ошибка печати, код выхода всё равно по итогам проверок.
-fn run_doctor(codec: &str) -> ExitCode {
+fn run_doctor(codec: &str, json: bool) -> ExitCode {
     let checks = doctor::run(codec);
     let (code, summary) = doctor::summarize(&checks);
     let mut out = io::stdout().lock();
     let printed = (|| {
-        for c in &checks {
-            writeln!(out, "{}", doctor::render(c))?;
+        if json {
+            writeln!(out, "{}", doctor::checks_json(&checks))?;
+        } else {
+            for c in &checks {
+                writeln!(out, "{}", doctor::render(c))?;
+            }
+            writeln!(out, "{summary}")?;
         }
-        writeln!(out, "{summary}")?;
         out.flush()
     })();
     if let Err(e) = printed
@@ -273,11 +284,15 @@ fn list_line(w: &WindowInfo) -> String {
 }
 
 /// `list`: закрытый stdout (например, `wincap list | head`) — не ошибка, выход 0 без паники.
-fn run_list(filter: &str) -> ExitCode {
+fn run_list(filter: &str, json: bool) -> ExitCode {
     let all = list_windows();
     let found = filter_windows(&all, filter);
     let mut out = io::stdout().lock();
     let printed = (|| {
+        if json {
+            return writeln!(out, "{}", wincap::windows::windows_json(&found))
+                .and_then(|_| out.flush());
+        }
         if found.is_empty() {
             writeln!(out, "Ничего не найдено.")?;
         }

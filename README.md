@@ -16,7 +16,7 @@ cargo build --release
 
 Исполняемый файл: `target\release\wincap.exe`.
 
-Рядом с папкой `wincap` должна лежать папка с исходниками [procear](https://github.com/W1ckeddamn/procear) (`..\procear`, например `D:\Rust\wincap` и `D:\Rust\procear`): `wincap` подключает её как зависимость по относительному пути (`path = "../procear"` в `Cargo.toml`) ради записи звука `--audio`. Без неё проект не соберётся, даже если `--audio` не нужен.
+Зависимость [procear](https://github.com/W1ckeddamn/procear) (запись звука для `--audio`) подтягивается из git по зафиксированной ревизии (`rev` в `Cargo.toml`), отдельно клонировать её не нужно: достаточно клонировать `wincap` и выполнить `cargo build --release`. Нужен доступ к github.com при первой сборке.
 
 ### Где `wincap` ищет ffmpeg
 

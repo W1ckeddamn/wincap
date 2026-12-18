@@ -1,0 +1,24 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      # Тесты, которым нужны настоящие окна, ffmpeg и звук (record_e2e, keepalive_e2e),
+      # на раннере без рабочего стола не идут: их гоняют локально.
+      - run: >
+          cargo test --lib --bins
+          --test audio --test cli --test encode --test frames --test keepalive
+          --test mux --test process_identity --test target --test windows_filter

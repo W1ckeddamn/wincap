@@ -367,6 +367,7 @@ dependencies = [
 [[package]]
 name = "procear"
 version = "0.1.0"
+source = "git+https://github.com/W1ckeddamn/procear?rev=85b29972dad84cc73d274a713e7badb285e716b6#85b29972dad84cc73d274a713e7badb285e716b6"
 dependencies = [
  "hound",
  "sysinfo",

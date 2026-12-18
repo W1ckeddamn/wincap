@@ -703,6 +703,8 @@ fn stop_flag_finalises_file() {
             pid: 0,
             backend: Default::default(),
             vfr: false,
+            preset: None,
+            fragment: true,
         },
         stop,
     )
@@ -1292,6 +1294,8 @@ fn audio_for_missing_process_keeps_video() {
             pid: u32::MAX - 2,
             backend: Default::default(),
             vfr: false,
+            preset: None,
+            fragment: true,
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -1338,6 +1342,8 @@ fn stop_flag_with_audio_finalises_file() {
             pid: std::process::id(),
             backend: Default::default(),
             vfr: false,
+            preset: None,
+            fragment: true,
         },
         stop,
     )
@@ -1496,6 +1502,8 @@ fn record_in_process(win: &TestWindow, out: &Path, secs: u64, audio: bool) -> Re
             pid: std::process::id(),
             backend: Default::default(),
             vfr: false,
+            preset: None,
+            fragment: true,
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -1752,4 +1760,32 @@ fn vfr_with_audio_muxes_a_clip_of_the_right_length() {
     // Audio ends with the video (apad + -shortest), so both streams last about the same.
     let a = probe_audio(&t, &files.out).expect("audio stream");
     assert_near(a.duration, p.duration, 0.4, "audio vs video duration");
+}
+
+#[test]
+fn without_output_the_file_is_named_by_time_and_never_overwritten() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new("autoname");
+    let dir = std::env::temp_dir().join(format!("wincap-autoname-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // A pre-existing capture.mp4 (the old default) must stay untouched.
+    std::fs::write(dir.join("capture.mp4"), b"keep me").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+    cmd.args(["record", &win.title, "-d", "1"])
+        .current_dir(&dir);
+    let (ok, stdout, stderr) = spawn(cmd).finish(Duration::from_secs(20));
+    assert!(ok, "{stdout}\n{stderr}");
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let made: Vec<_> = names
+        .iter()
+        .filter(|n| n.starts_with("capture-") && n.ends_with(".mp4"))
+        .collect();
+    assert_eq!(made.len(), 1, "{names:?}");
+    assert_eq!(std::fs::read(dir.join("capture.mp4")).unwrap(), b"keep me");
+    assert!(probe(&t, &dir.join(made[0])).frames >= 25);
+    let _ = std::fs::remove_dir_all(&dir);
 }

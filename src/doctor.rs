@@ -391,6 +391,8 @@ fn probe_codec(ffmpeg: &Path, codec: &str) -> Probe {
         codec: codec.into(),
         output: tmp.0.clone(),
         vfr: false,
+        preset: crate::encode::default_preset(codec).map(String::from),
+        fragmented: true,
     };
     let frame = vec![0x80u8; (PROBE_SIZE * PROBE_SIZE * 4) as usize];
     run_ffmpeg(ffmpeg, &build_args(&opts), frame, PROBE_TIMEOUT)

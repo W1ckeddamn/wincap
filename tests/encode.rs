@@ -16,6 +16,8 @@ fn opts(width: u32, height: u32) -> EncodeOptions {
         codec: "libx264".to_string(),
         output: PathBuf::from("out.mp4"),
         vfr: false,
+        preset: None,
+        fragmented: false,
     }
 }
 
@@ -356,5 +358,114 @@ fn constant_rate_keeps_the_fixed_input_rate_and_no_vfr_flags() {
         !args
             .iter()
             .any(|a| a == "-fps_mode" || a == "-use_wallclock_as_timestamps")
+    );
+}
+
+#[test]
+fn preset_and_fragment_flags_are_passed_when_asked() {
+    let mut o = opts(640, 480);
+    o.preset = Some("veryfast".into());
+    o.fragmented = true;
+    let args = build_args(&o);
+    assert!(has_pair(&args, "-preset", "veryfast"), "{args:?}");
+    assert!(
+        has_pair(
+            &args,
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof"
+        ),
+        "{args:?}"
+    );
+    assert!(has_pair(&args, "-frag_duration", "1000000"), "{args:?}");
+    assert!(has_pair(&args, "-flush_packets", "1"), "{args:?}");
+    let plain = build_args(&opts(640, 480));
+    assert!(
+        !plain
+            .iter()
+            .any(|a| a == "-preset" || a == "-movflags" || a == "-frag_duration")
+    );
+}
+
+#[test]
+fn default_preset_is_only_for_x264_and_x265() {
+    use wincap::encode::default_preset;
+    assert_eq!(default_preset("libx264"), Some("veryfast"));
+    assert_eq!(default_preset("libx265"), Some("veryfast"));
+    // Other encoders name their presets differently: passing veryfast would make ffmpeg fail.
+    assert_eq!(default_preset("h264_nvenc"), None);
+    assert_eq!(default_preset("libvpx-vp9"), None);
+}
+
+#[test]
+fn fragmented_output_only_for_the_mp4_family() {
+    use wincap::encode::supports_fragmented;
+    for ok in ["a.mp4", "A.MP4", "x.m4v", "x.mov", "dir/c.video.tmp.mp4"] {
+        assert!(supports_fragmented(std::path::Path::new(ok)), "{ok}");
+    }
+    for no in ["a.mkv", "a.webm", "a", "a.mp4.wav"] {
+        assert!(!supports_fragmented(std::path::Path::new(no)), "{no}");
+    }
+}
+
+/// Hard-killing ffmpeg (no chance to write the moov atom) must leave a fragmented file readable,
+/// while a plain MP4 written the same way is lost: that is the point of fragmenting.
+#[test]
+fn a_killed_ffmpeg_leaves_a_playable_fragmented_file() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let Ok(ffmpeg) = find_ffmpeg() else {
+        eprintln!("SKIPPED: ffmpeg not found");
+        return;
+    };
+    let ffprobe = ffmpeg.with_file_name("ffprobe.exe");
+    if !ffprobe.exists() {
+        eprintln!("SKIPPED: ffprobe not next to ffmpeg");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("wincap-frag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let frames_of = |fragmented: bool, name: &str| -> Option<u32> {
+        let mut o = opts(64, 64);
+        o.output = dir.join(name);
+        o.fragmented = fragmented;
+        o.preset = Some("ultrafast".into());
+        let mut child = Command::new(&ffmpeg)
+            .args(build_args(&o))
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let frame = vec![0x40u8; 64 * 64 * 4];
+        // 2.5 s of media time at 30 fps, well under the 250-frame keyframe interval.
+        for _ in 0..75 {
+            stdin.write_all(&frame).unwrap();
+        }
+        stdin.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        child.kill().unwrap(); // no graceful finish: no moov at the end
+        let _ = child.wait();
+        let out = Command::new(&ffprobe)
+            .args(["-v", "error", "-select_streams", "v:0", "-count_frames"])
+            .args(["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
+            .arg(&o.output)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_end_matches(',')
+            .parse()
+            .ok()
+    };
+    let fragmented = frames_of(true, "frag.mp4");
+    let plain = frames_of(false, "plain.mp4");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        fragmented.is_some_and(|n| n >= 30),
+        "fragmented file should keep at least the first second: {fragmented:?}"
+    );
+    assert_eq!(
+        plain, None,
+        "a plain MP4 killed mid-write has no moov: {plain:?}"
     );
 }

@@ -41,9 +41,9 @@ enum Cmd {
     Record {
         /// PID, часть заголовка или имя процесса
         window: String,
-        /// Выходной файл
-        #[arg(short, long, default_value = "capture.mp4")]
-        output: PathBuf,
+        /// Выходной файл (по умолчанию capture-ГГГГММДД-ЧЧММСС.mp4 в текущей папке)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
         /// Длительность в секундах (без неё — до Ctrl+C)
         #[arg(short, long, value_name = "СЕК", value_parser = parse_duration)]
         duration: Option<Duration>,
@@ -74,6 +74,14 @@ enum Cmd {
         /// на статичном окне); --fps тогда задаёт верхнюю границу частоты
         #[arg(long)]
         vfr: bool,
+        /// Пресет кодека (-preset). По умолчанию veryfast для libx264/libx265, для остальных
+        /// кодеков не передаётся
+        #[arg(long)]
+        preset: Option<String>,
+        /// Писать обычный MP4 вместо фрагментированного (фрагментированный проигрывается, даже
+        /// если запись оборвана, но некоторые редакторы его не любят)
+        #[arg(long)]
+        no_fragment: bool,
     },
     /// Проверить окружение без записи: ffmpeg, захват окон, рамку, кодек и звук
     Doctor {
@@ -160,9 +168,11 @@ fn main() -> ExitCode {
             audio,
             capture,
             vfr,
+            preset,
+            no_fragment,
         } => run_record(RecordArgs {
             window,
-            output,
+            output: output.unwrap_or_else(default_output),
             duration,
             fps,
             crf,
@@ -172,9 +182,26 @@ fn main() -> ExitCode {
             audio,
             capture,
             vfr,
+            preset,
+            fragment: !no_fragment,
         }),
         Cmd::Doctor { codec } => run_doctor(&codec),
     }
+}
+
+/// Имя выходного файла по умолчанию: `capture-ГГГГММДД-ЧЧММСС.mp4` по местному времени, чтобы
+/// новая запись не затирала прежнюю.
+fn timestamped_name(y: u16, mo: u16, d: u16, h: u16, mi: u16, sec: u16) -> String {
+    format!("capture-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{sec:02}.mp4")
+}
+
+fn default_output() -> PathBuf {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    // SAFETY: возвращает структуру по значению, указателей нет.
+    let t = unsafe { GetLocalTime() };
+    PathBuf::from(timestamped_name(
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+    ))
 }
 
 /// `doctor`: по строке на проверку и итог; код выхода 1, если есть хоть один FAIL.
@@ -250,6 +277,8 @@ struct RecordArgs {
     audio: bool,
     capture: CaptureBackend,
     vfr: bool,
+    preset: Option<String>,
+    fragment: bool,
 }
 
 /// Код выхода: 0, если записан хотя бы один кадр (в том числе когда окно закрылось посреди
@@ -329,6 +358,8 @@ fn run_record(a: RecordArgs) -> ExitCode {
         pid: target.pid,
         backend: a.capture,
         vfr: a.vfr,
+        preset: a.preset.clone(),
+        fragment: a.fragment,
     };
     match record(opts, stop) {
         Ok(s) => {
@@ -394,8 +425,8 @@ fn second_ctrl_c_message(output: &std::path::Path, audio: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioOutcome, WindowInfo, audio_suffix, list_line, parse_crf, parse_duration, parse_fps,
-        second_ctrl_c_message,
+        AudioOutcome, WindowInfo, audio_suffix, default_output, list_line, parse_crf,
+        parse_duration, parse_fps, second_ctrl_c_message, timestamped_name,
     };
     use std::path::Path;
 
@@ -439,6 +470,27 @@ mod tests {
         assert_eq!(parse_crf("0"), Ok(0));
         assert_eq!(parse_crf("51"), Ok(51));
         assert!(parse_crf("52").unwrap_err().contains("от 0 до 51"));
+    }
+
+    #[test]
+    fn default_output_name_has_the_local_time_in_it() {
+        assert_eq!(
+            timestamped_name(2026, 3, 7, 9, 5, 2),
+            "capture-20260307-090502.mp4"
+        );
+    }
+
+    #[test]
+    fn default_output_is_a_plain_mp4_name_in_the_current_folder() {
+        let p = default_output();
+        let name = p.to_string_lossy();
+        assert!(
+            name.starts_with("capture-")
+                && name.ends_with(".mp4")
+                && p.parent() == Some("".as_ref()),
+            "{name}"
+        );
+        assert_eq!(name.len(), "capture-20260307-090502.mp4".len());
     }
 
     #[test]

@@ -20,6 +20,10 @@ pub struct EncodeOptions {
     /// Переменная частота кадров (`--vfr`): ffmpeg ставит метки времени по моменту получения
     /// кадра, `fps` тогда лишь верхняя граница частоты, которую выдерживает вызывающий.
     pub vfr: bool,
+    /// Пресет кодека (`-preset`); `None` — не передавать (по умолчанию ffmpeg).
+    pub preset: Option<String>,
+    /// Фрагментированный MP4: файл проигрывается, даже если запись оборвана.
+    pub fragmented: bool,
 }
 
 #[derive(Debug)]
@@ -160,6 +164,23 @@ fn even_down(v: u32) -> u32 {
     (v & !1).max(2)
 }
 
+/// Пресет по умолчанию для кодека: у `libx264`/`libx265` без него работает тяжёлый `medium`,
+/// для экрана хватает `veryfast`. У остальных кодеков имена пресетов свои (у `nvenc` это
+/// `p1`..`p7` и т. д.), поэтому им по умолчанию ничего не передаётся.
+pub fn default_preset(codec: &str) -> Option<&'static str> {
+    matches!(codec, "libx264" | "libx265").then_some("veryfast")
+}
+
+/// Можно ли писать фрагментированный MP4 (флаг `-movflags` понимают только контейнеры
+/// семейства MP4; у `mkv` и прочих запись и так переживает обрыв).
+pub fn supports_fragmented(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["mp4", "m4v", "mov"]
+            .iter()
+            .any(|k| e.eq_ignore_ascii_case(k))
+    })
+}
+
 /// Размер видео в файле: вход обрезается до чётных ширины и высоты (`yuv420p`), не меньше 2.
 pub fn output_size(width: u32, height: u32) -> (u32, u32) {
     (even_down(width), even_down(height))
@@ -207,8 +228,25 @@ pub fn build_args(o: &EncodeOptions) -> Vec<OsString> {
         o.crf.to_string(),
         "-pix_fmt".into(),
         "yuv420p".into(),
-        "-y".into(),
     ]);
+    if let Some(p) = &o.preset {
+        args.extend(["-preset".into(), p.clone()]);
+    }
+    if o.fragmented {
+        // Фрагмент каждую секунду, а не только на ключевых кадрах (x264 ставит их раз в 250
+        // кадров): при обрыве теряется не больше секунды записи.
+        args.extend([
+            "-movflags".into(),
+            "+frag_keyframe+empty_moov+default_base_moof".into(),
+            "-frag_duration".into(),
+            "1000000".into(),
+            // Без этого записанные фрагменты оседают в буфере ввода-вывода ffmpeg и при обрыве
+            // не доходят до файла.
+            "-flush_packets".into(),
+            "1".into(),
+        ]);
+    }
+    args.push("-y".into());
     let mut args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
     args.push(file_arg(&o.output));
     args

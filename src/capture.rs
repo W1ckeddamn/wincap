@@ -21,7 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
 use crate::backend::{CaptureBackend, Shared, Source};
 pub use crate::capture_audio::AudioOutcome;
 use crate::capture_audio::{AudioSession, plan_outputs};
-use crate::encode::{EncodeError, EncodeOptions, Encoder, find_ffmpeg, output_size};
+use crate::encode::{
+    EncodeError, EncodeOptions, Encoder, default_preset, find_ffmpeg, output_size,
+    supports_fragmented,
+};
 use crate::frames::{BlackDetector, Pacer, fit_frame};
 use crate::keepalive::KeepAlive;
 use crate::mux::mux;
@@ -64,6 +67,10 @@ pub struct RecordOptions {
     pub backend: CaptureBackend,
     /// Переменная частота кадров (`--vfr`): неизменившиеся кадры не пишутся.
     pub vfr: bool,
+    /// Пресет кодека; `None` — по умолчанию для кодека (`encode::default_preset`).
+    pub preset: Option<String>,
+    /// Писать фрагментированный MP4 (где контейнер это позволяет).
+    pub fragment: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -485,6 +492,11 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         fps: opts.fps,
         crf: opts.crf,
         codec: opts.codec.clone(),
+        preset: opts
+            .preset
+            .clone()
+            .or_else(|| default_preset(&opts.codec).map(String::from)),
+        fragmented: opts.fragment && supports_fragmented(&video_target),
         output: video_target,
         vfr: opts.vfr,
     };

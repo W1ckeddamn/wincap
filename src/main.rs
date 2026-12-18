@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -6,13 +7,15 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
-use wincap::capture::{RecordOptions, record};
+use wincap::capture::{CaptureError, RecordOptions, record};
 use wincap::encode::find_ffmpeg;
 use wincap::target::resolve_target;
 use wincap::windows::{filter_windows, list_windows};
 
 /// Верхняя граница `--fps`.
 const MAX_FPS: u32 = 240;
+/// Код выхода при повторном Ctrl+C (как у консольных программ, прерванных по SIGINT).
+const EXIT_SECOND_CTRL_C: i32 = 130;
 
 #[derive(Parser)]
 #[command(name = "wincap", about = "Запись картинки одного окна Windows")]
@@ -68,7 +71,20 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     Duration::try_from_secs_f64(secs).map_err(|_| "слишком большая длительность".into())
 }
 
+/// Размеры окон в `list` и кадры WGC — в физических пикселях (per-monitor DPI aware v2).
+/// Ошибка не фатальна (например, режим уже задан манифестом).
+fn set_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    // SAFETY: меняет только режим DPI этого процесса, до создания окон и потоков.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 fn main() -> ExitCode {
+    set_dpi_awareness();
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
@@ -135,7 +151,8 @@ struct RecordArgs {
 }
 
 /// Код выхода: 0, если записан хотя бы один кадр (в том числе когда окно закрылось посреди
-/// записи); 1 при любой ошибке.
+/// записи); 1 при любой ошибке и когда файл не записан (в том числе Ctrl+C до первого кадра).
+/// Повторный Ctrl+C во время остановки завершает процесс сразу с кодом 130.
 fn run_record(a: RecordArgs) -> ExitCode {
     // ffmpeg проверяется до поиска окна: без него запись всё равно невозможна.
     if let Err(e) = find_ffmpeg() {
@@ -153,7 +170,18 @@ fn run_record(a: RecordArgs) -> ExitCode {
 
     let stop = Arc::new(AtomicBool::new(false));
     let handler_stop = stop.clone();
-    if let Err(e) = ctrlc::set_handler(move || handler_stop.store(true, Ordering::SeqCst)) {
+    let on_ctrl_c = move || {
+        if handler_stop.swap(true, Ordering::SeqCst) {
+            // Второй Ctrl+C: остановка зависла (например, ffmpeg не отвечает). Выходим сразу;
+            // труба ffmpeg закрывается вместе с процессом, и ffmpeg дописывает файл сам.
+            let _ = writeln!(
+                std::io::stderr(),
+                "Повторный Ctrl+C — выхожу немедленно, не дожидаясь ffmpeg."
+            );
+            std::process::exit(EXIT_SECOND_CTRL_C);
+        }
+    };
+    if let Err(e) = ctrlc::set_handler(on_ctrl_c) {
         eprintln!("Предупреждение: Ctrl+C не перехвачен ({e}); остановка только по -d.");
     }
 
@@ -189,6 +217,10 @@ fn run_record(a: RecordArgs) -> ExitCode {
                 a.output.display()
             );
             ExitCode::SUCCESS
+        }
+        Err(CaptureError::StoppedBeforeFirstFrame) => {
+            println!("Остановлено до первого кадра, файл не записан.");
+            ExitCode::from(1)
         }
         Err(e) => {
             eprintln!("Ошибка: {e}");

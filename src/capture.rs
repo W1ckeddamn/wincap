@@ -15,21 +15,31 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
-use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
+use windows_capture::capture::{
+    CaptureControl, Context, GraphicsCaptureApiError, GraphicsCaptureApiHandler,
+};
 use windows_capture::frame::Frame;
-use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::graphics_capture_api::{self, InternalCaptureControl};
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
     MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
 use windows_capture::window::Window;
 
-use crate::encode::{EncodeError, EncodeOptions, Encoder, find_ffmpeg};
+use crate::encode::{EncodeError, EncodeOptions, Encoder, find_ffmpeg, output_size};
 use crate::frames::{BlackDetector, Pacer, fit_frame};
 use crate::keepalive::KeepAlive;
 
-/// Сколько ждать первого пригодного кадра (не меньше 2x2) после старта захвата.
+/// Сколько ждать первого пригодного кадра (не меньше 2x2), пока окно НЕ свёрнуто. Пока окно
+/// свёрнуто, ожидание не ограничено: запись начнётся, когда окно развернут.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// Сколько после возврата окна не принимать кадры того размера, что приходили, пока оно было
+/// свёрнуто (запоздавший кадр свёрнутого окна не должен задать размер видео).
+const ICONIC_FRAME_GRACE: Duration = Duration::from_secs(1);
+/// Окно свёрнуто дольше этого при включённой и не поставленной на паузу защите: предупреждение.
+const STUCK_ICONIC_WARNING: Duration = Duration::from_secs(1);
+/// Сколько ждать, что окно исчезнет, если поток захвата завершился сам (окно закрывается).
+const CAPTURE_EXIT_GRACE: Duration = Duration::from_millis(300);
 /// Сколько ждать, пока свёрнутое окно вернётся после `restore_now`.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Длина серии полностью чёрных кадров для предупреждения, в секундах видео.
@@ -61,6 +71,8 @@ pub enum CaptureError {
     WindowGone,
     /// Окно закрылось раньше, чем пришёл первый кадр: файл не создан.
     ClosedBeforeFirstFrame,
+    /// Остановка (Ctrl+C) раньше, чем пришёл первый кадр: файл не создан.
+    StoppedBeforeFirstFrame,
     /// Захват не отдал ни одного кадра размером хотя бы 2x2.
     NoFrames,
     /// Ошибка Windows Graphics Capture.
@@ -76,6 +88,9 @@ impl fmt::Display for CaptureError {
             Self::ClosedBeforeFirstFrame => {
                 write!(f, "окно закрылось до первого кадра, файл не записан")
             }
+            Self::StoppedBeforeFirstFrame => {
+                write!(f, "остановлено до первого кадра, файл не записан")
+            }
             Self::NoFrames => write!(
                 f,
                 "захват не отдал ни одного кадра (окно нулевого размера или не рисуется)"
@@ -86,8 +101,9 @@ impl fmt::Display for CaptureError {
                 if matches!(err, EncodeError::Pipe(_) | EncodeError::FfmpegFailed(_)) {
                     write!(
                         f,
-                        "\nПодсказка: проверьте, что файл «{}» не открыт в другой программе, \
-                         а папка существует и доступна для записи.",
+                        "\nПодсказка: причина обычно в сообщении ffmpeg выше. Проверьте --codec и \
+                         --crf, а также что файл «{}» не открыт в другой программе, а папка \
+                         существует и доступна для записи.",
                         output.display()
                     )?;
                 }
@@ -170,6 +186,14 @@ impl CaptureGuard {
     fn finished(&self) -> bool {
         self.0.as_ref().is_none_or(CaptureControl::is_finished)
     }
+
+    /// Ошибка завершившегося потока захвата, текстом.
+    fn take_error(&mut self) -> String {
+        match self.0.take().map(CaptureControl::stop) {
+            Some(Err(e)) => e.to_string(),
+            _ => "поток захвата завершился без сообщения об ошибке".into(),
+        }
+    }
 }
 
 impl Drop for CaptureGuard {
@@ -215,19 +239,25 @@ pub enum StopReason {
     Requested,
     /// Истекла `--duration`.
     Duration,
-    /// Окно закрыто или захват завершился.
+    /// Окно закрыто.
     WindowClosed,
+    /// Поток захвата остановился сам, а окно живо: ошибка захвата.
+    CaptureFailed,
 }
 
-/// Решает, пора ли остановиться. Приоритет: окно пропало, затем флаг, затем длительность.
+/// Решает, пора ли остановиться. Приоритет: окно пропало, затем сбой захвата, затем флаг,
+/// затем длительность.
 pub fn stop_reason(
     stop_requested: bool,
     window_closed: bool,
+    capture_failed: bool,
     elapsed: Duration,
     duration: Option<Duration>,
 ) -> Option<StopReason> {
     if window_closed {
         Some(StopReason::WindowClosed)
+    } else if capture_failed {
+        Some(StopReason::CaptureFailed)
     } else if stop_requested {
         Some(StopReason::Requested)
     } else if duration.is_some_and(|d| elapsed >= d) {
@@ -243,6 +273,24 @@ pub fn poll_interval(fps: u32) -> Duration {
     half.clamp(Duration::from_millis(1), Duration::from_millis(15))
 }
 
+/// `true`, если кадр с такими размерами и длиной буфера пригоден для записи как есть; иначе
+/// `fit_frame` подставит чёрный кадр-заглушку (его нельзя считать «чёрным кадром окна»).
+fn frame_is_real(data_len: usize, width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && data_len >= width as usize * height as usize * 4
+}
+
+/// Первое сообщение об ожидании свёрнутого окна.
+fn print_waiting_for_restore(keep_alive: bool) {
+    if keep_alive {
+        println!("Окно всё ещё свёрнуто — жду, пока его развернут; запись начнётся после этого.");
+    } else {
+        println!(
+            "Окно свёрнуто, а защита отключена (--no-keep-alive) — жду, пока окно развернут; \
+             запись начнётся после этого."
+        );
+    }
+}
+
 /// Записывает окно `opts.hwnd` в `opts.output` до `stop`, `duration` или закрытия окна.
 pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummary, CaptureError> {
     let ffmpeg = find_ffmpeg().map_err(|err| CaptureError::Encode {
@@ -252,6 +300,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     if !window_alive(opts.hwnd) {
         return Err(CaptureError::WindowGone);
     }
+    let stopped = || stop.load(Ordering::SeqCst);
 
     // Защита снимается последней: объявлена первой, значит удаляется последней.
     let keep_alive = if opts.keep_alive {
@@ -275,21 +324,10 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         None
     };
 
-    if window_iconic(opts.hwnd) {
-        if keep_alive.is_some() {
-            println!("Окно свёрнуто — возвращаю его, чтобы запись не замёрзла.");
-            KeepAlive::restore_now(opts.hwnd);
-            if !wait_for(RESTORE_TIMEOUT, || !window_iconic(opts.hwnd)) {
-                eprintln!(
-                    "Предупреждение: окно не вернулось из свёрнутого состояния, запись может стоять на одном кадре."
-                );
-            }
-        } else {
-            eprintln!(
-                "Предупреждение: окно свёрнуто, а защита отключена (--no-keep-alive): \
-                 запись будет стоять на одном кадре, пока окно не развернут."
-            );
-        }
+    if window_iconic(opts.hwnd) && keep_alive.is_some() {
+        println!("Окно свёрнуто — возвращаю его, чтобы запись не замёрзла.");
+        KeepAlive::restore_now(opts.hwnd);
+        wait_for(RESTORE_TIMEOUT, || !window_iconic(opts.hwnd) || stopped());
     }
 
     let shared = Arc::new(Shared::default());
@@ -306,44 +344,89 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         ))
     };
     // Без рамки захвата по умолчанию (IsBorderRequired = false, только Windows 11). Если
-    // система или крейт не дают её убрать, пишем с рамкой.
+    // система не даёт её убрать (`BorderConfigUnsupported`), пишем с рамкой; любая другая
+    // ошибка старта — это ошибка захвата.
     let control = if opts.border {
         start(DrawBorderSettings::Default)
     } else {
-        start(DrawBorderSettings::WithoutBorder).or_else(|_| {
-            println!("Рамку захвата скрыть не удалось (нужна Windows 11), запись пойдёт с рамкой.");
-            start(DrawBorderSettings::Default)
-        })
+        match start(DrawBorderSettings::WithoutBorder) {
+            Err(GraphicsCaptureApiError::GraphicsCaptureApiError(
+                graphics_capture_api::Error::BorderConfigUnsupported,
+            )) => {
+                println!(
+                    "Рамку захвата скрыть не удалось (нужна Windows 11), запись пойдёт с рамкой."
+                );
+                start(DrawBorderSettings::Default)
+            }
+            other => other,
+        }
     }
     .map_err(|e| CaptureError::Capture(e.to_string()))?;
-    let capture = CaptureGuard(Some(control));
-    let closed =
-        || shared.closed.load(Ordering::SeqCst) || capture.finished() || !window_alive(opts.hwnd);
+    let mut capture = CaptureGuard(Some(control));
+    let window_gone = || shared.closed.load(Ordering::SeqCst) || !window_alive(opts.hwnd);
+    // Поток захвата завершился, а окно живо. Закрытие окна тоже завершает поток, поэтому
+    // сначала даём окну немного времени исчезнуть.
+    let capture_failed = |capture: &CaptureGuard| {
+        capture.finished()
+            && !window_gone()
+            && !wait_for(CAPTURE_EXIT_GRACE, window_gone)
+    };
 
-    // Размер видео фиксируется по первому кадру не меньше 2x2 (после возврата окна, так что
-    // это настоящий размер, а не размер иконки свёрнутого окна).
+    // Размер видео фиксируется по первому кадру не меньше 2x2, пришедшему, пока окно НЕ
+    // свёрнуто: это настоящий размер, а не размер свёрнутого окна. Пока окно свёрнуто,
+    // ждём без ограничения времени (до возврата окна, его закрытия или Ctrl+C).
     let mut first_seq = 0;
+    let mut deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    let mut waiting_printed = false;
+    let mut iconic_sizes: Vec<(u32, u32)> = Vec::new();
+    let mut restored_at: Option<Instant> = None;
     let (width, height) = loop {
+        if stopped() {
+            return Err(CaptureError::StoppedBeforeFirstFrame);
+        }
+        if window_gone() {
+            return Err(CaptureError::ClosedBeforeFirstFrame);
+        }
+        if capture_failed(&capture) {
+            return Err(CaptureError::Capture(capture.take_error()));
+        }
+        if window_iconic(opts.hwnd) {
+            if !waiting_printed {
+                waiting_printed = true;
+                print_waiting_for_restore(keep_alive.is_some());
+            }
+            let latest = shared.lock();
+            if latest.seq > first_seq {
+                first_seq = latest.seq;
+                if !iconic_sizes.contains(&(latest.width, latest.height)) {
+                    iconic_sizes.push((latest.width, latest.height));
+                }
+            }
+            drop(latest);
+            restored_at = None;
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        if waiting_printed && restored_at.is_none() {
+            restored_at = Some(Instant::now());
+            deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+        }
+        let in_grace = restored_at.is_some_and(|t| t.elapsed() < ICONIC_FRAME_GRACE);
         {
             let latest = shared.lock();
             if latest.seq > first_seq {
                 first_seq = latest.seq;
-                if latest.width >= 2 && latest.height >= 2 {
-                    break (latest.width, latest.height);
+                let size = (latest.width, latest.height);
+                let stale = in_grace && iconic_sizes.contains(&size);
+                if size.0 >= 2 && size.1 >= 2 && !stale {
+                    break size;
                 }
             }
         }
-        if closed() {
-            return Err(CaptureError::ClosedBeforeFirstFrame);
-        }
-        if stop.load(Ordering::SeqCst) {
+        if Instant::now() >= deadline {
             return Err(CaptureError::NoFrames);
         }
-        if !wait_for(FIRST_FRAME_TIMEOUT, || {
-            shared.lock().seq > first_seq || closed()
-        }) {
-            return Err(CaptureError::NoFrames);
-        }
+        thread::sleep(Duration::from_millis(20));
     };
 
     let enc_opts = EncodeOptions {
@@ -359,25 +442,26 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         output: opts.output.clone(),
     };
     let mut encoder = Encoder::start(&ffmpeg, &enc_opts).map_err(encode_err)?;
-    println!("Запись началась: {width}x{height}. Остановка — Ctrl+C.");
+    let (out_w, out_h) = output_size(width, height);
+    println!("Запись началась: {out_w}x{out_h}. Остановка — Ctrl+C.");
 
     let mut pacer = Pacer::new(opts.fps);
     let mut black = BlackDetector::new(opts.fps.saturating_mul(BLACK_SECONDS));
     let mut black_warning = false;
     let mut frame: Vec<u8> = Vec::new();
+    let mut frame_real = false;
     let mut frame_seq = 0u64;
     let mut frames = 0u64;
     let started = Instant::now();
     let interval = poll_interval(opts.fps);
+    let mut iconic_since: Option<Instant> = None;
+    let mut stuck_warned = false;
 
     let reason = loop {
         let elapsed = started.elapsed();
-        let reason = stop_reason(
-            stop.load(Ordering::SeqCst),
-            closed(),
-            elapsed,
-            opts.duration,
-        );
+        let gone = window_gone();
+        let failed = !gone && capture_failed(&capture);
+        let reason = stop_reason(stopped(), gone, failed, elapsed, opts.duration);
         // При остановке по длительности дописываем кадры ровно до неё.
         let at = match (reason, opts.duration) {
             (Some(StopReason::Duration), Some(d)) => d,
@@ -393,6 +477,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
                 let latest = shared.lock();
                 if latest.seq != frame_seq {
                     frame_seq = latest.seq;
+                    frame_real = frame_is_real(latest.data.len(), latest.width, latest.height);
                     frame = fit_frame(&latest.data, latest.width, latest.height, width, height);
                 }
             }
@@ -406,7 +491,8 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
                     return Err(encode_err(err));
                 }
                 frames += 1;
-                if black.push(&frame) && !black_warning {
+                // Заглушка вместо пустого кадра — не признак DRM, детектор её не видит.
+                if frame_real && black.push(&frame) && !black_warning {
                     black_warning = true;
                     eprintln!(
                         "Предупреждение: окно отдаёт полностью чёрные кадры. Обычно это защита \
@@ -419,13 +505,37 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         if let Some(r) = reason {
             break r;
         }
+        // Защита включена и не на паузе, а окно всё равно свёрнуто: предупредить один раз за
+        // каждый такой случай.
+        let guarded = keep_alive.as_ref().is_some_and(|ka| !ka.is_paused());
+        if guarded && window_iconic(opts.hwnd) {
+            let since = *iconic_since.get_or_insert_with(Instant::now);
+            if !stuck_warned && since.elapsed() >= STUCK_ICONIC_WARNING {
+                stuck_warned = true;
+                eprintln!(
+                    "Предупреждение: окно свёрнуто и не возвращается, запись стоит на одном \
+                     кадре. Разверните окно вручную."
+                );
+            }
+        } else {
+            iconic_since = None;
+            stuck_warned = false;
+        }
         thread::sleep(interval);
     };
 
+    let capture_error = (reason == StopReason::CaptureFailed).then(|| capture.take_error());
     drop(capture);
     encoder.finish().map_err(encode_err)?;
     drop(keep_alive);
 
+    if let Some(e) = capture_error {
+        return Err(CaptureError::Capture(format!(
+            "поток захвата остановился, а окно осталось открытым: {e}. Записанное ({frames} \
+             кадров) сохранено в «{}».",
+            opts.output.display()
+        )));
+    }
     if reason == StopReason::WindowClosed {
         println!("Окно закрыто — запись завершена.");
     }
@@ -444,20 +554,33 @@ mod tests {
 
     #[test]
     fn stop_reason_priority_and_duration() {
-        assert_eq!(stop_reason(false, false, S, None), None);
-        assert_eq!(stop_reason(false, false, S, Some(2 * S)), None);
+        assert_eq!(stop_reason(false, false, false, S, None), None);
+        assert_eq!(stop_reason(false, false, false, S, Some(2 * S)), None);
         assert_eq!(
-            stop_reason(false, false, 2 * S, Some(2 * S)),
+            stop_reason(false, false, false, 2 * S, Some(2 * S)),
             Some(StopReason::Duration)
         );
         assert_eq!(
-            stop_reason(true, false, 3 * S, Some(2 * S)),
+            stop_reason(true, false, false, 3 * S, Some(2 * S)),
             Some(StopReason::Requested)
         );
         assert_eq!(
-            stop_reason(true, true, 3 * S, Some(2 * S)),
+            stop_reason(true, false, true, 3 * S, Some(2 * S)),
+            Some(StopReason::CaptureFailed)
+        );
+        assert_eq!(
+            stop_reason(true, true, true, 3 * S, Some(2 * S)),
             Some(StopReason::WindowClosed)
         );
+    }
+
+    #[test]
+    fn placeholder_frames_are_not_real() {
+        assert!(frame_is_real(2 * 2 * 4, 2, 2));
+        assert!(!frame_is_real(0, 0, 0));
+        assert!(!frame_is_real(0, 2, 2));
+        assert!(!frame_is_real(4, 2, 2));
+        assert!(!frame_is_real(16, 0, 2));
     }
 
     #[test]

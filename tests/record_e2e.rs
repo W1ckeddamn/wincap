@@ -3,6 +3,7 @@
 //! Skipped (passes with a note) when ffmpeg or ffprobe is not available.
 
 use std::io::{BufRead, BufReader, Read};
+use std::ops::Deref;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use wincap::capture::{RecordOptions, record};
 use wincap::encode::find_ffmpeg;
+use wincap::keepalive::KeepAlive;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT,
@@ -155,6 +157,13 @@ impl TestWindow {
         }
     }
 
+    fn restore(&self) {
+        // SAFETY: our own window; restored without activation.
+        unsafe {
+            let _ = ShowWindow(self.h(), SW_SHOWNOACTIVATE);
+        }
+    }
+
     fn iconic(&self) -> bool {
         // SAFETY: plain query on our own window.
         unsafe { IsIconic(self.h()).as_bool() }
@@ -227,10 +236,30 @@ macro_rules! tools_or_skip {
     };
 }
 
-fn out_path(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("wincap-e2e-{}-{name}.mp4", std::process::id()));
+/// A temp file that is deleted when the guard drops, also when an assertion panics.
+struct TempFile(PathBuf);
+
+impl Deref for TempFile {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn temp_file(name: &str) -> TempFile {
+    let p = std::env::temp_dir().join(format!("wincap-e2e-{}-{name}", std::process::id()));
     let _ = std::fs::remove_file(&p);
-    p
+    TempFile(p)
+}
+
+fn out_path(name: &str) -> TempFile {
+    temp_file(&format!("{name}.mp4"))
 }
 
 #[derive(Debug)]
@@ -384,27 +413,43 @@ fn spawn(mut cmd: Command) -> Recording {
 }
 
 impl Recording {
-    /// Blocks until wincap reports that the first frame arrived and encoding started.
-    fn wait_started(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+    /// Blocks until a stdout line contains `needle`; returns that line.
+    fn wait_line(&mut self, needle: &str, max: Duration) -> String {
+        let deadline = Instant::now() + max;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match self.lines.recv_timeout(left) {
                 Ok(line) => {
-                    let started = line.contains("Запись началась");
                     self.stdout.push_str(&line);
                     self.stdout.push('\n');
-                    if started {
-                        return;
+                    if line.contains(needle) {
+                        return line;
                     }
                 }
                 Err(_) => break,
             }
         }
-        panic!("recording did not start; stdout so far:\n{}", self.stdout);
+        let _ = self.child.kill();
+        panic!("no «{needle}» in stdout; so far:\n{}", self.stdout);
     }
 
-    /// Waits for exit (at most `max`), returns (success, stdout, stderr).
-    fn finish(mut self, max: Duration) -> (bool, String, String) {
+    /// Blocks until wincap reports that the first frame arrived and encoding started.
+    fn wait_started(&mut self) -> String {
+        self.wait_line("Запись началась", Duration::from_secs(15))
+    }
+
+    fn running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    /// Sends Ctrl+Break to the child (it must be spawned with CREATE_NEW_PROCESS_GROUP).
+    /// `false` when there is no console to send it through.
+    fn ctrl_break(&mut self) -> bool {
+        // SAFETY: sends Ctrl+Break only to the new process group of our own child.
+        unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.child.id()) }.is_ok()
+    }
+
+    /// Exit code after exit (at most `max`), plus stdout and stderr.
+    fn finish_code(mut self, max: Duration) -> (Option<i32>, String, String) {
         let started = Instant::now();
         let status = loop {
             if let Some(st) = self.child.try_wait().unwrap() {
@@ -412,7 +457,7 @@ impl Recording {
             }
             if started.elapsed() > max {
                 let _ = self.child.kill();
-                panic!("wincap did not exit within {max:?}");
+                panic!("wincap did not exit within {max:?}; stdout:\n{}", self.stdout);
             }
             thread::sleep(Duration::from_millis(20));
         };
@@ -422,8 +467,42 @@ impl Recording {
         }
         let stderr = self.stderr.take().unwrap().join().unwrap();
         eprintln!("wincap stdout:\n{}wincap stderr:\n{stderr}", self.stdout);
-        (status.success(), self.stdout.clone(), stderr)
+        (status.code(), self.stdout.clone(), stderr)
     }
+
+    /// Waits for exit (at most `max`), returns (success, stdout, stderr).
+    fn finish(self, max: Duration) -> (bool, String, String) {
+        let (code, stdout, stderr) = self.finish_code(max);
+        (code == Some(0), stdout, stderr)
+    }
+}
+
+impl Drop for Recording {
+    /// A panicking test must not leave a recording process behind.
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// "WxH" from the «Запись началась: WxH.» line.
+fn started_size(line: &str) -> (u32, u32) {
+    let rest = line.split("Запись началась: ").nth(1).expect("start line");
+    let size = rest.split('.').next().unwrap();
+    let (w, h) = size.split_once('x').expect("WxH");
+    (w.trim().parse().unwrap(), h.trim().parse().unwrap())
+}
+
+fn group_cmd(args: &[&str], out: &Path) -> Command {
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+    cmd.args(args)
+        .arg("-o")
+        .arg(out)
+        .creation_flags(CREATE_NEW_PROCESS_GROUP);
+    cmd
 }
 
 fn assert_near(got: f64, want: f64, tol: f64, what: &str) {
@@ -439,24 +518,35 @@ fn assert_near(got: f64, want: f64, tol: f64, what: &str) {
 fn records_window_for_duration() {
     let t = tools_or_skip!();
     let win = TestWindow::new("duration");
+    // Odd size: the start line must report the cropped (even) size that ends up in the file.
+    win.resize(401, 301);
+    thread::sleep(Duration::from_millis(300));
     let file = out_path("duration");
-    let (ok, stdout, _) = spawn_record(&win.title, &file, "4").finish(Duration::from_secs(20));
+    let mut rec = spawn_record(&win.title, &file, "4");
+    let start_line = rec.wait_started();
+    let (ok, stdout, _) = rec.finish(Duration::from_secs(20));
     assert!(ok);
     assert!(stdout.contains("Готово: 120 кадров"));
-    // Borderless capture is the default and must be accepted on this system.
-    assert!(
-        !stdout.contains("Рамку захвата скрыть не удалось"),
-        "{stdout}"
-    );
+    if stdout.contains("Рамку захвата скрыть не удалось") {
+        // Windows 10: borderless capture is not available; the rest is still checked.
+        eprintln!("SKIP (borderless check): this system cannot hide the capture border");
+    }
 
     let p = probe(&t, &file);
     assert!(p.width >= 100 && p.height >= 100, "{p:?}");
     assert_eq!((p.width % 2, p.height % 2), (0, 0));
+    assert_eq!(started_size(&start_line), (p.width, p.height), "{start_line}");
     assert_near(p.duration, 4.0, 0.5, "duration");
     assert_near(f64::from(p.frames), 120.0, 3.0, "frames");
     assert_decodes_cleanly(&t, &file);
     assert_frames_change(&t, &file, 10, 110);
-    let _ = std::fs::remove_file(&file);
+
+    // `list` reports the same window size as the recorded frame (DPI aware, same pixels).
+    let list = Command::new(env!("CARGO_BIN_EXE_wincap"))
+        .args(["list", &win.title])
+        .output()
+        .unwrap();
+    eprintln!("list: {}", String::from_utf8_lossy(&list.stdout));
 }
 
 #[test]
@@ -480,7 +570,6 @@ fn minimize_during_recording_is_reverted() {
     assert_near(f64::from(p.frames), 120.0, 3.0, "frames");
     // After the minimize attempt (~frame 30) the picture keeps changing.
     assert_frames_change(&t, &file, 60, 118);
-    let _ = std::fs::remove_file(&file);
 }
 
 #[test]
@@ -496,6 +585,19 @@ fn minimized_at_start_is_restored_and_recorded_at_real_size() {
     win.minimize();
     thread::sleep(Duration::from_millis(300));
     assert!(win.iconic());
+    // `list` shows the size the window has when not minimized, not the tiny minimized one.
+    let list = Command::new(env!("CARGO_BIN_EXE_wincap"))
+        .args(["list", &win.title])
+        .output()
+        .unwrap();
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    eprintln!("list: {list}");
+    assert!(list.contains("[свёрнуто]"), "{list}");
+    let (lw, lh) = list
+        .split_whitespace()
+        .find_map(|w| w.split_once('x').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))))
+        .expect("size in list");
+    assert!(lw >= reference.width && lh >= reference.height, "{lw}x{lh} vs {reference:?}");
     let file = out_path("startmin");
     let (ok, stdout, _) = spawn_record(&win.title, &file, "2").finish(Duration::from_secs(20));
     assert!(ok);
@@ -509,8 +611,6 @@ fn minimized_at_start_is_restored_and_recorded_at_real_size() {
         "real size, not iconic"
     );
     assert_frames_change(&t, &file, 5, 58);
-    let _ = std::fs::remove_file(&ref_file);
-    let _ = std::fs::remove_file(&file);
 }
 
 #[test]
@@ -531,7 +631,6 @@ fn closing_window_mid_recording_finalises_file() {
     let p = probe(&t, &file);
     assert_near(p.duration, 1.5, 0.4, "duration");
     assert_decodes_cleanly(&t, &file);
-    let _ = std::fs::remove_file(&file);
 }
 
 #[test]
@@ -559,8 +658,6 @@ fn resizing_window_keeps_one_size() {
     assert!(ok);
     let reference = probe(&t, &ref_file);
     assert_eq!((p.width, p.height), (reference.width, reference.height));
-    let _ = std::fs::remove_file(&ref_file);
-    let _ = std::fs::remove_file(&file);
 }
 
 #[test]
@@ -580,7 +677,7 @@ fn stop_flag_finalises_file() {
             fps: FPS,
             crf: 20,
             codec: "libx264".into(),
-            output: file.clone(),
+            output: file.to_path_buf(),
             duration: None,
             keep_alive: true,
             border: false,
@@ -590,6 +687,9 @@ fn stop_flag_finalises_file() {
     .expect("record");
     timer.join().unwrap();
     eprintln!("{summary:?}");
+    // The keep-alive of the finished recording is released: a new one for the same window starts.
+    let ka = KeepAlive::start(win.hwnd).expect("keep-alive must be released after record()");
+    drop(ka);
     assert!(!summary.black_warning);
     // The flag is set 2 s after record() was called; start-up (hook, WGC, first frame) eats part.
     assert!(
@@ -601,7 +701,6 @@ fn stop_flag_finalises_file() {
     assert_eq!(u64::from(p.frames), summary.frames);
     assert_near(p.duration, summary.seconds, 0.1, "duration");
     assert_decodes_cleanly(&t, &file);
-    let _ = std::fs::remove_file(&file);
 }
 
 #[test]
@@ -626,7 +725,7 @@ fn console_break_finalises_file() {
     let file = out_path("ctrlbreak");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
     cmd.args(["record", &win.title, "--fps", &FPS.to_string(), "-o"])
-        .arg(&file)
+        .arg(&*file)
         .creation_flags(CREATE_NEW_PROCESS_GROUP);
     let mut rec = spawn(cmd);
     rec.wait_started();
@@ -643,7 +742,6 @@ fn console_break_finalises_file() {
     let p = probe(&t, &file);
     assert_near(p.duration, 1.5, 0.4, "duration");
     assert_decodes_cleanly(&t, &file);
-    let _ = std::fs::remove_file(&file);
 }
 
 #[test]
@@ -656,7 +754,6 @@ fn black_window_warns_once() {
     assert_eq!(stderr.matches("чёрные кадры").count(), 1, "{stderr}");
     assert!(stderr.contains("DRM") && stderr.contains("эксклюзивный полноэкранный режим"));
     assert_eq!(probe(&t, &file).frames, 90);
-    let _ = std::fs::remove_file(&file);
 }
 
 #[test]
@@ -668,7 +765,6 @@ fn very_short_duration_still_writes_a_frame() {
     assert!(ok);
     assert!(stdout.contains("Готово: 1 кадров"), "{stdout}");
     assert_eq!(probe(&t, &file).frames, 1);
-    let _ = std::fs::remove_file(&file);
 }
 
 #[test]
@@ -678,10 +774,128 @@ fn border_flag_still_records() {
     let file = out_path("border");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
     cmd.args(["record", &win.title, "-d", "2", "--border", "-o"])
-        .arg(&file);
+        .arg(&*file);
     let (ok, _, _) = spawn(cmd).finish(Duration::from_secs(20));
     assert!(ok);
     assert_eq!(probe(&t, &file).frames, 60);
     assert_frames_change(&t, &file, 5, 58);
-    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn no_keep_alive_minimized_at_start_waits_for_restore() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new("nokeepmin");
+    let ref_file = out_path("nokeepmin-ref");
+    let (ok, _, _) = spawn_record(&win.title, &ref_file, "1").finish(Duration::from_secs(20));
+    assert!(ok);
+    let reference = probe(&t, &ref_file);
+
+    win.minimize();
+    thread::sleep(Duration::from_millis(300));
+    assert!(win.iconic());
+    let file = out_path("nokeepmin");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+    cmd.args(["record", &win.title, "-d", "2", "--fps", &FPS.to_string()])
+        .arg("--no-keep-alive")
+        .arg("-o")
+        .arg(&*file);
+    let mut rec = spawn(cmd);
+    rec.wait_line("жду, пока окно развернут", Duration::from_secs(15));
+    // Longer than the 5 s first-frame timeout: a minimized window is waited for without limit.
+    thread::sleep(Duration::from_secs(6));
+    assert!(rec.running(), "must keep waiting while the window is minimized");
+    assert!(win.iconic(), "--no-keep-alive must not restore the window");
+
+    win.restore();
+    let start_line = rec.wait_started();
+    let (ok, stdout, _) = rec.finish(Duration::from_secs(20));
+    assert!(ok);
+    assert_eq!(
+        stdout.matches("жду, пока окно развернут").count(),
+        1,
+        "one waiting line: {stdout}"
+    );
+    let p = probe(&t, &file);
+    assert_eq!(
+        (p.width, p.height),
+        (reference.width, reference.height),
+        "real size, not the minimized one"
+    );
+    assert_eq!(started_size(&start_line), (p.width, p.height));
+    assert_near(f64::from(p.frames), 60.0, 2.0, "frames");
+    assert_frames_change(&t, &file, 5, 58);
+}
+
+#[test]
+fn ctrl_c_before_first_frame_stops_without_file() {
+    let _t = tools_or_skip!();
+    let win = TestWindow::new("stopearly");
+    win.minimize();
+    thread::sleep(Duration::from_millis(300));
+    let file = out_path("stopearly");
+    // A minimized window with --no-keep-alive: wincap waits before the first frame.
+    let cmd = group_cmd(&["record", &win.title, "--no-keep-alive"], &file);
+    let mut rec = spawn(cmd);
+    rec.wait_line("жду, пока окно развернут", Duration::from_secs(15));
+    if !rec.ctrl_break() {
+        eprintln!("SKIP: no console to send Ctrl+Break");
+        return;
+    }
+    let sent = Instant::now();
+    let (code, stdout, stderr) = rec.finish_code(Duration::from_secs(5));
+    eprintln!("exited {:?} after Ctrl+Break", sent.elapsed());
+    assert_eq!(code, Some(1), "no file written: exit code 1");
+    assert!(stdout.contains("Остановлено до первого кадра"), "{stdout}");
+    assert!(!stderr.contains("ни одного кадра"), "not a NoFrames error: {stderr}");
+    assert!(!file.exists());
+}
+
+#[test]
+fn bad_codec_shows_ffmpeg_message() {
+    let _t = tools_or_skip!();
+    let win = TestWindow::new("badcodec");
+    let file = out_path("badcodec");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+    cmd.args(["record", &win.title, "-d", "2", "--codec", "wincap_no_such_codec", "-o"])
+        .arg(&*file);
+    let (ok, _, stderr) = spawn(cmd).finish(Duration::from_secs(15));
+    assert!(!ok);
+    assert!(stderr.contains("ffmpeg: "), "ffmpeg's own message is shown: {stderr}");
+    assert!(stderr.contains("wincap_no_such_codec"), "{stderr}");
+    assert!(stderr.contains("--codec"), "hint names --codec: {stderr}");
+}
+
+#[test]
+fn second_ctrl_c_exits_immediately() {
+    let _t = tools_or_skip!();
+    let win = TestWindow::new("ctrlc2");
+    // A stand-in for a stuck ffmpeg: never reads its stdin, so frame writes block, and ends by
+    // itself after about 5 s.
+    let fake = temp_file("stuck-ffmpeg.bat");
+    std::fs::write(&*fake, "@ping -n 6 127.0.0.1 >nul\r\n").unwrap();
+    let file = out_path("ctrlc2");
+    let mut cmd = group_cmd(&["record", &win.title], &file);
+    cmd.env("WINCAP_FFMPEG", &*fake);
+    let mut rec = spawn(cmd);
+    rec.wait_started();
+    thread::sleep(Duration::from_millis(500));
+    if !rec.ctrl_break() {
+        eprintln!("SKIP: no console to send Ctrl+Break");
+        return;
+    }
+    thread::sleep(Duration::from_millis(700));
+    assert!(rec.running(), "first Ctrl+C waits for ffmpeg (stuck here)");
+    assert!(rec.ctrl_break());
+    let sent = Instant::now();
+    while rec.running() && sent.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let exited_after = sent.elapsed();
+    eprintln!("process exited {exited_after:?} after the second Ctrl+Break");
+    assert!(exited_after < Duration::from_secs(2), "{exited_after:?}");
+    // The fake ffmpeg (and its `ping`) inherited wincap's stderr, so the pipe closes only when
+    // it ends by itself, a few seconds later.
+    let (code, _, stderr) = rec.finish_code(Duration::from_secs(15));
+    assert_eq!(code, Some(130));
+    assert!(stderr.contains("Повторный Ctrl+C"), "{stderr}");
 }

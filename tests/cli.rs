@@ -140,3 +140,38 @@ fn record_without_ffmpeg_shows_hint() {
     assert!(err.contains("ffmpeg не найден"), "stderr: {err}");
     assert!(err.contains("WINCAP_FFMPEG"), "stderr: {err}");
 }
+
+#[test]
+fn audio_refuses_a_container_that_cannot_take_the_sound() {
+    let fake_ffmpeg = std::env::current_exe().unwrap();
+    for out_name in ["x.webm", "x"] {
+        let out = wincap()
+            .args([
+                "record",
+                "wincap-нет-такого-окна-7f3a9c",
+                "--audio",
+                "-o",
+                out_name,
+            ])
+            .env("WINCAP_FFMPEG", &fake_ffmpeg)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        // Refused before the window lookup, with one Russian line.
+        assert!(
+            err.contains(".mp4, .mov, .mkv или .m4v"),
+            "{out_name}: {err}"
+        );
+        assert!(!err.contains("не найдено"), "{out_name}: {err}");
+        assert_eq!(err.trim().lines().count(), 1, "{out_name}: {err}");
+        assert!(!std::path::Path::new(out_name).exists());
+    }
+    // Without --audio any name is fine (the window lookup fails instead).
+    let out = wincap()
+        .args(["record", "wincap-нет-такого-окна-7f3a9c", "-o", "x.webm"])
+        .env("WINCAP_FFMPEG", &fake_ffmpeg)
+        .output()
+        .unwrap();
+    assert!(stderr(&out).contains("не найдено"), "{}", stderr(&out));
+}

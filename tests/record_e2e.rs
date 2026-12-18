@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wincap::capture::{AudioOutcome, RecordOptions, record};
+use wincap::capture::{AudioOutcome, RecordOptions, RecordSummary, record};
 use wincap::capture_audio::kept_wav_path;
 use wincap::encode::find_ffmpeg;
 use wincap::keepalive::KeepAlive;
@@ -234,7 +234,7 @@ macro_rules! tools_or_skip {
         match tools() {
             Some(t) => t,
             None => {
-                eprintln!("SKIP: ffmpeg/ffprobe не найдены");
+                eprintln!("SKIPPED: ffmpeg/ffprobe не найдены");
                 return;
             }
         }
@@ -1442,29 +1442,88 @@ fn audio_tone_is_recorded_and_muxed() {
     assert_decodes_cleanly(&t, &files.out);
 }
 
+/// Environment variable that marks a re-executed copy of this test binary (see
+/// [`run_in_fresh_process`]); its value is the name of the test to run there.
+const FRESH_PROCESS_ENV: &str = "WINCAP_E2E_FRESH_PROCESS";
+
+/// `true` inside the fresh process started for test `name`.
+fn in_fresh_process(name: &str) -> bool {
+    std::env::var(FRESH_PROCESS_ENV).is_ok_and(|v| v == name)
+}
+
+/// Runs test `name` of this binary alone in a new process (nothing else ran there before it)
+/// and fails the calling test, with the child's output, unless the child test passed.
+/// Returns the child's stderr. Holds `AUDIO_LOCK`: the child is in this process tree, so its
+/// sound would otherwise leak into another test's recording.
+fn run_in_fresh_process(name: &str) -> String {
+    let _lock = audio_lock();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(FRESH_PROCESS_ENV, name)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    );
+    eprintln!("fresh process for {name}:\n{stdout}\n{stderr}");
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "the test failed in its fresh process: {:?}\n{stdout}\n{stderr}",
+        out.status
+    );
+    stderr
+}
+
+fn record_in_process(win: &TestWindow, out: &Path, secs: u64, audio: bool) -> RecordSummary {
+    record(
+        RecordOptions {
+            hwnd: win.hwnd,
+            fps: FPS,
+            crf: 20,
+            codec: "libx264".into(),
+            output: out.to_path_buf(),
+            duration: Some(Duration::from_secs(secs)),
+            keep_alive: true,
+            border: false,
+            audio,
+            pid: std::process::id(),
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("record")
+}
+
 /// Plays an audible 440 Hz tone for about 2 s (see `Tone`).
 /// ffmpeg cannot write the final file (unknown extension), after the video temp is complete:
-/// the video becomes -o and the audio stays next to it as `<out>.wav`.
+/// the video becomes -o and the audio stays next to it as `<out>.wav`. The CLI refuses such
+/// an extension with --audio, so this goes through `record()` in a fresh process.
 #[test]
 fn audio_mux_failure_keeps_video_and_wav() {
+    const NAME: &str = "audio_mux_failure_keeps_video_and_wav";
     let t = tools_or_skip!();
-    let _lock = audio_lock();
+    if !in_fresh_process(NAME) {
+        let stderr = run_in_fresh_process(NAME);
+        if !stderr.contains("SKIPPED") {
+            assert!(stderr.contains("ffmpeg не смог склеить"), "{stderr}");
+            assert!(stderr.contains("Видео без звука"), "{stderr}");
+        }
+        return;
+    }
     let win = TestWindow::new("muxfail");
     let files = AudioOut::new("muxfail.zzz");
     let tone = tone_or_skip!();
-    let (code, stdout, stderr) =
-        spawn(audio_cmd(&win, &files.out, "2")).finish_code(Duration::from_secs(25));
+    let summary = record_in_process(&win, &files.out, 2, true);
     drop(tone);
-    assert_eq!(code, Some(0), "the video is kept: exit code 0");
-    if audio_unavailable(&stderr) {
-        eprintln!("SKIP (sound part): process audio capture is not available here");
+    if summary.audio == AudioOutcome::Failed {
+        eprintln!("SKIPPED (sound part): process audio capture is not available here");
         return;
     }
-    assert!(stderr.contains("ffmpeg не смог склеить"), "{stderr}");
-    assert!(stderr.contains("Видео без звука"), "{stderr}");
-    assert!(
-        ready_line(&stdout).ends_with(", звук не склеен."),
-        "{stdout}"
+    assert_eq!(summary.audio, AudioOutcome::NotMuxed, "{summary:?}");
+    assert_eq!(
+        summary.video,
+        files.out.to_path_buf(),
+        "the video is kept as -o"
     );
     files.assert_no_temp_files();
     assert_eq!(probe(&t, &files.out).frames, 60);
@@ -1482,29 +1541,19 @@ fn audio_mux_failure_keeps_video_and_wav() {
 
 /// Regression: after a recording with audio, a second `record()` in the same process used to
 /// crash (STATUS_ACCESS_VIOLATION in the window capture start: the process MTA was torn down).
+/// Runs in a fresh process, so no earlier test can have set up COM in a way that hides the bug.
 #[test]
 fn record_again_after_audio_in_same_process() {
+    const NAME: &str = "record_again_after_audio_in_same_process";
     let t = tools_or_skip!();
-    let _lock = audio_lock();
+    if !in_fresh_process(NAME) {
+        run_in_fresh_process(NAME);
+        return;
+    }
     let win = TestWindow::new("again");
     for (i, audio) in [true, false, true].into_iter().enumerate() {
         let files = AudioOut::new(&format!("again{i}.mp4"));
-        let summary = record(
-            RecordOptions {
-                hwnd: win.hwnd,
-                fps: FPS,
-                crf: 20,
-                codec: "libx264".into(),
-                output: files.out.to_path_buf(),
-                duration: Some(Duration::from_secs(1)),
-                keep_alive: true,
-                border: false,
-                audio,
-                pid: std::process::id(),
-            },
-            Arc::new(AtomicBool::new(false)),
-        )
-        .expect("record");
+        let summary = record_in_process(&win, &files.out, 1, audio);
         eprintln!("run {i}: {summary:?}");
         assert_eq!(summary.audio == AudioOutcome::Off, !audio);
         files.assert_no_temp_files();

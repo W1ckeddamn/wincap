@@ -111,23 +111,53 @@ fn hold_process_mta() {
     });
 }
 
-/// Заменяет `to` файлом `from`. `rename` в Windows заменяет существующий файл; если не вышло
-/// (например, `to` недописан и помечен только для чтения), удаляем `to` и пробуем ещё раз.
-/// До [`RENAME_ATTEMPTS`] попыток с паузой: только что закрытый файл может быть ненадолго занят.
+/// Заменяет `to` файлом `from`. `rename` в Windows заменяет существующий файл, поэтому
+/// прежний `to` (например, старый `-o` или `<выход>.wav` пользователя) не удаляется заранее:
+/// до [`RENAME_ATTEMPTS`] попыток с паузой (только что закрытый файл может быть ненадолго
+/// занят), и только если все они не удались — крайняя мера: удалить `to` и переименовать ещё
+/// раз (например, `to` помечен только для чтения).
 fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    replace_file_with(from, to, |a, b| fs::rename(a, b))
+}
+
+/// [`replace_file`] с подменяемым `rename` (шов для тестов).
+fn replace_file_with(
+    from: &Path,
+    to: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let mut attempt = 1;
     loop {
-        let r = fs::rename(from, to).or_else(|_| {
-            let _ = fs::remove_file(to);
-            fs::rename(from, to)
-        });
-        match r {
+        match rename(from, to) {
+            Ok(()) => return Ok(()),
             Err(_) if attempt < RENAME_ATTEMPTS => {
                 attempt += 1;
                 thread::sleep(RENAME_PAUSE);
             }
-            other => return other,
+            Err(e) => {
+                if fs::remove_file(to).is_err() {
+                    return Err(e);
+                }
+                return rename(from, to);
+            }
         }
+    }
+}
+
+/// Расширения `-o`, в которые с `--audio` склеиваются видео (H.264 и др.) и AAC.
+const AUDIO_CONTAINERS: [&str; 4] = ["mp4", "mov", "mkv", "m4v"];
+
+/// С `--audio` выходной файл должен быть контейнером, принимающим видео и AAC: `.mp4`,
+/// `.mov`, `.mkv` или `.m4v` (регистр не важен). Иначе `Err` с текстом для пользователя.
+pub fn check_audio_container(output: &Path) -> Result<(), String> {
+    let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if AUDIO_CONTAINERS.iter().any(|c| c.eq_ignore_ascii_case(ext)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "с --audio выходной файл должен иметь расширение .mp4, .mov, .mkv или .m4v, а «{}» — нет",
+            output.display()
+        ))
     }
 }
 
@@ -155,7 +185,7 @@ enum Stopped {
 
 /// Временные файлы записи с `--audio` и поток звука. Объявляется в `record` раньше захвата и
 /// `Encoder`, поэтому при ошибке или панике удаляется после них, когда видео уже дописано.
-pub struct AudioSession {
+pub(crate) struct AudioSession {
     output: PathBuf,
     video_tmp: PathBuf,
     wav_tmp: PathBuf,
@@ -169,7 +199,7 @@ pub struct AudioSession {
 
 impl AudioSession {
     /// `video_tmp` и `wav_tmp` — пути из [`plan_outputs`] для `output`.
-    pub fn new(output: &Path, video_tmp: PathBuf, wav_tmp: PathBuf) -> AudioSession {
+    pub(crate) fn new(output: &Path, video_tmp: PathBuf, wav_tmp: PathBuf) -> AudioSession {
         AudioSession {
             output: output.to_path_buf(),
             video_tmp,
@@ -183,7 +213,7 @@ impl AudioSession {
 
     /// Начинает запись звука процесса `pid` (и его дочерних). При сбое печатает одну строку и
     /// возвращает `false`: запись видео продолжается без звука.
-    pub fn start(&mut self, pid: u32) -> bool {
+    pub(crate) fn start(&mut self, pid: u32) -> bool {
         hold_process_mta();
         self.start_with(|wav| {
             // Только для тестов, см. `FAIL_FOR_TEST_ENV`.
@@ -197,7 +227,7 @@ impl AudioSession {
     }
 
     /// Как [`start`](Self::start), но запись звука запускает `start` (шов для тестов).
-    pub fn start_with(
+    pub(crate) fn start_with(
         &mut self,
         start: impl FnOnce(&Path) -> Result<AudioRecorder, AudioError>,
     ) -> bool {
@@ -214,7 +244,7 @@ impl AudioSession {
     }
 
     /// `Encoder` запущен и пишет во временное видео.
-    pub fn video_started(&mut self) {
+    pub(crate) fn video_started(&mut self) {
         self.video_started = true;
     }
 
@@ -263,7 +293,7 @@ impl AudioSession {
     /// Обычное завершение, когда `Encoder` уже дописал временное видео: останавливает звук,
     /// склеивает (`mux(видео, звук, смещение, выход)`) или применяет правила сбоя.
     /// `video_first_frame` — момент, соответствующий нулевому кадру видео.
-    pub fn finish(
+    pub(crate) fn finish(
         mut self,
         video_first_frame: Instant,
         mux: impl FnOnce(&Path, &Path, f64, &Path) -> Result<(), MuxError>,
@@ -575,6 +605,16 @@ mod tests {
         (s, out)
     }
 
+    /// Interleaved stereo samples that differ inside the block (L != R, a ramp).
+    fn ramp(base: f32, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let step = (i / 2 + 1) as f32 / 10_000.0;
+                if i % 2 == 0 { base + step } else { base - step }
+            })
+            .collect()
+    }
+
     fn names(dir: &Dir) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(&dir.0)
             .unwrap()
@@ -614,8 +654,11 @@ mod tests {
     #[test]
     fn mux_failure_replaces_output_with_video_and_keeps_wav() {
         let dir = Dir::new("muxfail");
-        let (s, out) = session(&dir, vec![vec![0.25; 960]], Duration::from_millis(5));
+        let sound = ramp(0.25, 960);
+        let (s, out) = session(&dir, vec![sound.clone()], Duration::from_millis(5));
         fs::write(&out, b"OLD").unwrap();
+        // An existing `<out>.wav` of the user is replaced by the new sound, not lost first.
+        fs::write(kept_wav_path(&out), b"OLD WAV").unwrap();
         let f = s.finish(Instant::now(), |_, _, _, o| {
             // ffmpeg with `-y` clobbered the old file and left a partial one.
             fs::write(o, b"PARTIAL").unwrap();
@@ -630,7 +673,7 @@ mod tests {
             .into_samples::<f32>()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(samples, vec![0.25; 960]);
+        assert_eq!(samples, sound);
     }
 
     #[test]
@@ -774,5 +817,94 @@ mod tests {
         release.join().unwrap();
         assert_eq!(fs::read(&to).unwrap(), b"NEW");
         assert!(!from.exists());
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let d =
+                std::env::temp_dir().join(format!("wincap-replace-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn transient_rename_failures_never_delete_the_existing_target() {
+        let dir = Dir::new("transient");
+        let (from, to) = (dir.0.join("new"), dir.0.join("old"));
+        fs::write(&from, b"NEW").unwrap();
+        fs::write(&to, b"USER FILE").unwrap();
+        let calls = Cell::new(0);
+        replace_file_with(&from, &to, |a, b| {
+            calls.set(calls.get() + 1);
+            assert_eq!(
+                fs::read(b).unwrap(),
+                b"USER FILE",
+                "the existing file is still there at attempt {}",
+                calls.get()
+            );
+            if calls.get() < 3 {
+                Err(io::Error::other("busy"))
+            } else {
+                fs::rename(a, b)
+            }
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 3);
+        assert_eq!(fs::read(&to).unwrap(), b"NEW");
+    }
+
+    #[test]
+    fn target_is_removed_only_after_every_rename_failed() {
+        let dir = Dir::new("lastresort");
+        let (from, to) = (dir.0.join("new"), dir.0.join("old"));
+        fs::write(&from, b"NEW").unwrap();
+        fs::write(&to, b"STUCK").unwrap();
+        let calls = Cell::new(0);
+        // Rename refuses while the target exists (like a read-only target).
+        replace_file_with(&from, &to, |a, b| {
+            calls.set(calls.get() + 1);
+            if b.exists() {
+                Err(io::Error::other("target exists"))
+            } else {
+                fs::rename(a, b)
+            }
+        })
+        .unwrap();
+        assert_eq!(calls.get(), RENAME_ATTEMPTS + 1);
+        assert_eq!(fs::read(&to).unwrap(), b"NEW");
+    }
+
+    #[test]
+    fn audio_container_check() {
+        for ok in [
+            "a.mp4",
+            "a.MP4",
+            "a.mov",
+            "a.mkv",
+            "a.m4v",
+            r"C:\з п\out.Mkv",
+        ] {
+            assert!(check_audio_container(Path::new(ok)).is_ok(), "{ok}");
+        }
+        for bad in ["a.webm", "a.zzz", "a", "a.mp4.", "a.wav", ".mp4x"] {
+            let e = check_audio_container(Path::new(bad)).unwrap_err();
+            assert!(e.contains("--audio") && e.contains(".mp4"), "{bad}: {e}");
+        }
     }
 }

@@ -8,6 +8,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use wincap::capture::{AudioOutcome, CaptureError, RecordOptions, record};
+use wincap::capture_audio::check_audio_container;
 use wincap::encode::find_ffmpeg;
 use wincap::mux::temp_paths;
 use wincap::target::resolve_target;
@@ -209,6 +210,13 @@ struct RecordArgs {
 /// записи); 1 при любой ошибке и когда файл не записан (в том числе Ctrl+C до первого кадра).
 /// Повторный Ctrl+C во время остановки завершает процесс сразу с кодом 130.
 fn run_record(a: RecordArgs) -> ExitCode {
+    // До всего остального: иначе видео и звук склеились бы не в тот контейнер, что в имени.
+    if a.audio
+        && let Err(e) = check_audio_container(&a.output)
+    {
+        eprintln!("Ошибка: {e}.");
+        return ExitCode::from(1);
+    }
     // ffmpeg проверяется до поиска окна: без него запись всё равно невозможна.
     if let Err(e) = find_ffmpeg() {
         eprintln!("Ошибка: {e}.");

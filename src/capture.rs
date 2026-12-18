@@ -34,6 +34,7 @@ use crate::encode::{EncodeError, EncodeOptions, Encoder, find_ffmpeg, output_siz
 use crate::frames::{BlackDetector, Pacer, fit_frame};
 use crate::keepalive::KeepAlive;
 use crate::mux::mux;
+use crate::process_identity::ProcessIdentity;
 
 /// Сколько ждать первого пригодного кадра (не меньше 2x2), пока окно НЕ свёрнуто. Пока окно
 /// свёрнуто, ожидание не ограничено: запись начнётся, когда окно развернут.
@@ -258,21 +259,29 @@ pub(crate) enum StopReason {
     Duration,
     /// Окно закрыто.
     WindowClosed,
+    /// Процесс окна завершился или его pid занят другим процессом.
+    ProcessChanged,
     /// Поток захвата остановился сам, а окно живо: ошибка захвата.
     CaptureFailed,
 }
 
-/// Решает, пора ли остановиться. Приоритет: окно пропало, затем сбой захвата, затем флаг,
-/// затем длительность.
+/// Как часто проверяется личность процесса окна.
+const PROCESS_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Решает, пора ли остановиться. Приоритет: окно пропало, затем процесс завершился или
+/// заменён, затем сбой захвата, затем флаг, затем длительность.
 pub(crate) fn stop_reason(
     stop_requested: bool,
     window_closed: bool,
+    process_changed: bool,
     capture_failed: bool,
     elapsed: Duration,
     duration: Option<Duration>,
 ) -> Option<StopReason> {
     if window_closed {
         Some(StopReason::WindowClosed)
+    } else if process_changed {
+        Some(StopReason::ProcessChanged)
     } else if capture_failed {
         Some(StopReason::CaptureFailed)
     } else if stop_requested {
@@ -429,6 +438,8 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         return Err(CaptureError::WindowGone);
     }
     let stopped = || stop.load(Ordering::SeqCst);
+    // Нельзя открыть процесс (повышенные права) — проверка просто не выполняется.
+    let identity = ProcessIdentity::capture(opts.pid);
 
     // Защита снимается последней: объявлена первой, значит удаляется последней.
     let keep_alive = opts
@@ -556,12 +567,28 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     let interval = poll_interval(opts.fps);
     let mut iconic_since: Option<Instant> = None;
     let mut stuck_warned = false;
+    let mut process_checked = Instant::now();
+    let mut process_changed = false;
 
     let reason = loop {
         let elapsed = started.elapsed();
         let gone = window_gone();
-        let failed = !gone && capture_failed(&capture);
-        let reason = stop_reason(stopped(), gone, failed, elapsed, opts.duration);
+        if let Some(id) = &identity
+            && !process_changed
+            && process_checked.elapsed() >= PROCESS_CHECK_INTERVAL
+        {
+            process_checked = Instant::now();
+            process_changed = !id.is_alive_same();
+        }
+        let failed = !gone && !process_changed && capture_failed(&capture);
+        let reason = stop_reason(
+            stopped(),
+            gone,
+            process_changed,
+            failed,
+            elapsed,
+            opts.duration,
+        );
         // При остановке по длительности дописываем кадры ровно до неё.
         let at = match (reason, opts.duration) {
             (Some(StopReason::Duration), Some(d)) => d,
@@ -648,6 +675,9 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     }
     if reason == StopReason::WindowClosed {
         println!("Окно закрыто — запись завершена.");
+    }
+    if reason == StopReason::ProcessChanged {
+        println!("Процесс окна завершился или заменён — запись остановлена.");
     }
     Ok(RecordSummary {
         frames,
@@ -767,22 +797,29 @@ mod tests {
 
     #[test]
     fn stop_reason_priority_and_duration() {
-        assert_eq!(stop_reason(false, false, false, S, None), None);
-        assert_eq!(stop_reason(false, false, false, S, Some(2 * S)), None);
+        let sr = |stop, closed, process, failed, el, d| {
+            stop_reason(stop, closed, process, failed, el, d)
+        };
+        assert_eq!(sr(false, false, false, false, S, None), None);
+        assert_eq!(sr(false, false, false, false, S, Some(2 * S)), None);
         assert_eq!(
-            stop_reason(false, false, false, 2 * S, Some(2 * S)),
+            sr(false, false, false, false, 2 * S, Some(2 * S)),
             Some(StopReason::Duration)
         );
         assert_eq!(
-            stop_reason(true, false, false, 3 * S, Some(2 * S)),
+            sr(true, false, false, false, 3 * S, Some(2 * S)),
             Some(StopReason::Requested)
         );
         assert_eq!(
-            stop_reason(true, false, true, 3 * S, Some(2 * S)),
+            sr(true, false, false, true, 3 * S, Some(2 * S)),
             Some(StopReason::CaptureFailed)
         );
         assert_eq!(
-            stop_reason(true, true, true, 3 * S, Some(2 * S)),
+            sr(true, false, true, true, 3 * S, Some(2 * S)),
+            Some(StopReason::ProcessChanged)
+        );
+        assert_eq!(
+            sr(true, true, true, true, 3 * S, Some(2 * S)),
             Some(StopReason::WindowClosed)
         );
     }

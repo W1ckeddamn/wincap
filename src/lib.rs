@@ -5,5 +5,6 @@ pub mod encode;
 pub mod frames;
 pub mod keepalive;
 pub mod mux;
+pub mod process_identity;
 pub mod target;
 pub mod windows;

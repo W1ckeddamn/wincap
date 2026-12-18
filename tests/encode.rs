@@ -1,4 +1,6 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use wincap::encode::{
     EncodeError, EncodeOptions, Encoder, build_args, find_ffmpeg, find_ffmpeg_in,
@@ -15,8 +17,19 @@ fn opts(width: u32, height: u32) -> EncodeOptions {
     }
 }
 
-fn has_pair(args: &[String], key: &str, value: &str) -> bool {
+fn has_pair(args: &[OsString], key: &str, value: &str) -> bool {
     args.windows(2).any(|w| w[0] == key && w[1] == value)
+}
+
+/// ffmpeg for tests that need a real one; prints a clear line when it is missing.
+fn ffmpeg_or_skip() -> Option<PathBuf> {
+    match find_ffmpeg() {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("SKIPPED: ffmpeg не найден ({e})");
+            None
+        }
+    }
 }
 
 #[test]
@@ -36,8 +49,40 @@ fn args_use_defaults_crf_and_codec() {
     assert!(has_pair(&args, "-crf", "20"));
     assert!(has_pair(&args, "-pix_fmt", "yuv420p"));
     assert!(has_pair(&args, "-loglevel", "error"));
-    assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
-    assert!(args.contains(&"-y".to_string()));
+    assert_eq!(
+        args.last().map(OsString::as_os_str),
+        Some("file:out.mp4".as_ref())
+    );
+    assert!(args.iter().any(|a| a == "-y"));
+}
+
+#[test]
+fn args_carry_custom_crf_and_codec() {
+    let mut o = opts(640, 480);
+    o.crf = 35;
+    o.codec = "libx265".into();
+    let args = build_args(&o);
+    assert!(has_pair(&args, "-c:v", "libx265"));
+    assert!(has_pair(&args, "-crf", "35"));
+    assert!(!has_pair(&args, "-c:v", "libx264"));
+}
+
+#[test]
+fn output_path_is_passed_as_a_file_url_without_lossy_conversion() {
+    use std::os::windows::ffi::OsStringExt;
+    // A name that starts with '-' would otherwise be parsed by ffmpeg as an option, and a
+    // "proto:" prefix as a protocol; `file:` makes every output a plain file.
+    let mut o = opts(64, 64);
+    o.output = PathBuf::from("-weird.mp4");
+    assert_eq!(build_args(&o).last().unwrap(), "file:-weird.mp4");
+    o.output = PathBuf::from(r"C:\з п\out.mp4");
+    assert_eq!(build_args(&o).last().unwrap(), r"file:C:\з п\out.mp4");
+    // An unpaired surrogate survives (to_string_lossy would turn it into U+FFFD).
+    let odd = OsString::from_wide(&[0x61, 0xD800, 0x2E, 0x6D, 0x70, 0x34]);
+    o.output = PathBuf::from(odd.clone());
+    let mut want = OsString::from("file:");
+    want.push(&odd);
+    assert_eq!(build_args(&o).last().unwrap(), &want);
 }
 
 #[test]
@@ -51,7 +96,9 @@ fn odd_size_is_handled() {
 
 #[test]
 fn write_frame_rejects_wrong_length() {
-    let Ok(ffmpeg) = find_ffmpeg() else { return };
+    let Some(ffmpeg) = ffmpeg_or_skip() else {
+        return;
+    };
     let mut o = opts(64, 64);
     o.output = std::env::temp_dir().join("wincap_encode_wronglen.mp4");
     let mut enc = Encoder::start(&ffmpeg, &o).expect("start");
@@ -111,7 +158,9 @@ fn find_ffmpeg_honors_env_var() {
 
 #[test]
 fn drop_without_finish_finalizes_file() {
-    let Ok(ffmpeg) = find_ffmpeg() else { return };
+    let Some(ffmpeg) = ffmpeg_or_skip() else {
+        return;
+    };
     let mut o = opts(64, 64);
     o.output = std::env::temp_dir().join("wincap_encode_drop.mp4");
     let _ = std::fs::remove_file(&o.output);
@@ -171,7 +220,9 @@ fn spawn_failure_has_its_own_message() {
 
 #[test]
 fn encodes_real_clip() {
-    let Ok(ffmpeg) = find_ffmpeg() else { return };
+    let Some(ffmpeg) = ffmpeg_or_skip() else {
+        return;
+    };
     let mut o = opts(64, 64);
     o.output = std::env::temp_dir().join("wincap_encode_clip.mp4");
     let _ = std::fs::remove_file(&o.output);
@@ -181,7 +232,78 @@ fn encodes_real_clip() {
         enc.write_frame(&frame).expect("write");
     }
     enc.finish().expect("finish");
-    let len = std::fs::metadata(Path::new(&o.output)).expect("file").len();
-    assert!(len > 0);
+    let bytes = std::fs::read(Path::new(&o.output)).expect("file");
     let _ = std::fs::remove_file(&o.output);
+    assert!(has_atom(&bytes, b"ftyp"), "no ftyp");
+    assert!(
+        has_atom(&bytes, b"moov"),
+        "no moov: the MP4 was not finalised"
+    );
+}
+
+/// Removes the file when dropped, also when an assertion panics.
+struct Remove(PathBuf);
+
+impl Drop for Remove {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn output_name_starting_with_dash_is_a_file() {
+    let Some(ffmpeg) = ffmpeg_or_skip() else {
+        return;
+    };
+    // Relative to the current directory (the package root under `cargo test`).
+    let name = format!("-wincap-weird-{}.mp4", std::process::id());
+    let _guard = Remove(PathBuf::from(&name));
+    let mut o = opts(64, 64);
+    o.output = PathBuf::from(&name);
+    let mut enc = Encoder::start(&ffmpeg, &o).expect("start");
+    for i in 0..5u8 {
+        enc.write_frame(&vec![i * 40; 64 * 64 * 4]).expect("write");
+    }
+    enc.finish()
+        .expect("ffmpeg must take a name starting with '-' as the output file");
+    let bytes = std::fs::read(&name).expect("file written under its own name");
+    assert!(has_atom(&bytes, b"moov"));
+}
+
+#[test]
+fn dead_ffmpeg_is_reported_as_such_and_finish_gives_its_code() {
+    let Some(ffmpeg) = ffmpeg_or_skip() else {
+        return;
+    };
+    let mut o = opts(64, 64);
+    o.codec = "wincap_no_such_codec".into();
+    o.output =
+        std::env::temp_dir().join(format!("wincap_encode_badcodec_{}.mp4", std::process::id()));
+    let _guard = Remove(o.output.clone());
+    let mut enc = Encoder::start(&ffmpeg, &o).expect("start");
+    let frame = vec![0u8; 64 * 64 * 4];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let err = loop {
+        match enc.write_frame(&frame) {
+            Ok(()) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "ffmpeg with a bad codec kept running"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(err, EncodeError::FfmpegExited), "{err:?}");
+    let text = err.to_string();
+    assert!(text.contains("ffmpeg завершился"), "{text}");
+    assert!(
+        !text.contains("передачи кадров"),
+        "not a pipe wording: {text}"
+    );
+    match enc.finish() {
+        Err(EncodeError::FfmpegFailed(code)) => assert_ne!(code, 0),
+        other => panic!("expected FfmpegFailed, got {other:?}"),
+    }
 }

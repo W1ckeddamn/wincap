@@ -112,7 +112,10 @@ impl fmt::Display for CaptureError {
             Self::Capture(e) => write!(f, "ошибка захвата окна: {e}"),
             Self::Encode { err, output } => {
                 write!(f, "{err}")?;
-                if matches!(err, EncodeError::Pipe(_) | EncodeError::FfmpegFailed(_)) {
+                if matches!(
+                    err,
+                    EncodeError::Pipe(_) | EncodeError::FfmpegExited | EncodeError::FfmpegFailed(_)
+                ) {
                     write!(
                         f,
                         "\nПодсказка: причина обычно в сообщении ffmpeg выше. Проверьте --codec и \

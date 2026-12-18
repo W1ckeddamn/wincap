@@ -35,6 +35,8 @@ pub enum EncodeError {
         got: usize,
     },
     Pipe(io::Error),
+    /// ffmpeg закрыл вход (труба разорвана): процесс завершился, не дождавшись конца кадров.
+    FfmpegExited,
     FfmpegFailed(i32),
 }
 
@@ -62,6 +64,10 @@ impl fmt::Display for EncodeError {
                 "неверный размер кадра: ожидалось {expected} байт, получено {got}"
             ),
             EncodeError::Pipe(e) => write!(f, "ошибка передачи кадров в ffmpeg: {e}"),
+            EncodeError::FfmpegExited => write!(
+                f,
+                "ffmpeg завершился раньше времени и больше не принимает кадры"
+            ),
             EncodeError::FfmpegFailed(code) => {
                 write!(f, "ffmpeg завершился с ошибкой (код {code})")
             }
@@ -124,9 +130,17 @@ pub fn output_size(width: u32, height: u32) -> (u32, u32) {
     (even_down(width), even_down(height))
 }
 
-pub fn build_args(o: &EncodeOptions) -> Vec<String> {
+/// Путь для ffmpeg как `file:<путь>`, без преобразования в UTF-8: имя, начинающееся с `-`,
+/// иначе было бы принято за ключ, а `что-то:` в начале — за протокол.
+pub(crate) fn file_arg(path: &Path) -> OsString {
+    let mut arg = OsString::from("file:");
+    arg.push(path.as_os_str());
+    arg
+}
+
+pub fn build_args(o: &EncodeOptions) -> Vec<OsString> {
     let (ew, eh) = output_size(o.width, o.height);
-    vec![
+    let args: Vec<String> = vec![
         "-loglevel".to_string(),
         "error".into(),
         "-f".into(),
@@ -148,8 +162,10 @@ pub fn build_args(o: &EncodeOptions) -> Vec<String> {
         "-pix_fmt".into(),
         "yuv420p".into(),
         "-y".into(),
-        o.output.to_string_lossy().into_owned(),
-    ]
+    ];
+    let mut args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    args.push(file_arg(&o.output));
+    args
 }
 
 pub struct Encoder {
@@ -225,7 +241,11 @@ impl Encoder {
         let stdin = self.stdin.as_mut().ok_or_else(|| {
             EncodeError::Pipe(io::Error::new(io::ErrorKind::BrokenPipe, "stdin закрыт"))
         })?;
-        stdin.write_all(bgra).map_err(EncodeError::Pipe)
+        stdin.write_all(bgra).map_err(|e| match e.kind() {
+            // ffmpeg вышел (ошибка кодека, вывода и т. п.): дело не в трубе, а в нём самом.
+            io::ErrorKind::BrokenPipe => EncodeError::FfmpegExited,
+            _ => EncodeError::Pipe(e),
+        })
     }
 
     pub fn finish(mut self) -> Result<(), EncodeError> {

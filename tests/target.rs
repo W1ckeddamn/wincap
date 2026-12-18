@@ -105,3 +105,23 @@ fn not_found_message_is_russian() {
     let err = TargetError::NotFound("abc".to_string());
     assert!(err.to_string().contains("не найдено"));
 }
+
+#[test]
+fn largest_area_wins_not_largest_width() {
+    // The widest window is not the largest one: area decides.
+    let all = vec![
+        win(1, 1, "app.exe", "App wide strip", 3000, 100),
+        win(2, 2, "app.exe", "App main", 1200, 900),
+        win(3, 3, "app.exe", "App tall strip", 100, 2000),
+    ];
+    assert_eq!(resolve_target(&all, "app").unwrap().hwnd, 2);
+}
+
+#[test]
+fn empty_spec_is_not_found() {
+    let all = vec![win(1, 1, "notepad.exe", "Блокнот", 800, 600)];
+    assert_eq!(
+        resolve_target(&all, ""),
+        Err(TargetError::NotFound(String::new()))
+    );
+}

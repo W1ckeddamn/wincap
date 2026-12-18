@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -11,10 +11,12 @@ use wincap::capture::{AudioOutcome, CaptureError, RecordOptions, record};
 use wincap::encode::find_ffmpeg;
 use wincap::mux::temp_paths;
 use wincap::target::resolve_target;
-use wincap::windows::{filter_windows, list_windows};
+use wincap::windows::{WindowInfo, filter_windows, list_windows};
 
 /// Верхняя граница `--fps`.
 const MAX_FPS: u32 = 240;
+/// Верхняя граница `--crf`.
+const MAX_CRF: u32 = 51;
 /// Код выхода при повторном Ctrl+C (как у консольных программ, прерванных по SIGINT).
 const EXIT_SECOND_CTRL_C: i32 = 130;
 
@@ -43,10 +45,10 @@ enum Cmd {
         #[arg(short, long, value_name = "СЕК", value_parser = parse_duration)]
         duration: Option<Duration>,
         /// Кадров в секунду
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=MAX_FPS as i64))]
+        #[arg(long, default_value_t = 30, value_parser = parse_fps)]
         fps: u32,
         /// Качество x264 (0 — без потерь, 51 — худшее)
-        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(0..=51))]
+        #[arg(long, default_value_t = 20, value_parser = parse_crf)]
         crf: u32,
         /// Видеокодек ffmpeg
         #[arg(long, default_value = "libx264")]
@@ -61,6 +63,31 @@ enum Cmd {
         #[arg(long)]
         audio: bool,
     },
+}
+
+/// Целое из `range`; сообщения по-русски (текст вокруг них печатает clap).
+fn parse_in_range(s: &str, range: std::ops::RangeInclusive<u32>) -> Result<u32, String> {
+    let v: u32 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("«{s}» — не целое неотрицательное число"))?;
+    if range.contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!(
+            "допустимо от {} до {}, указано {v}",
+            range.start(),
+            range.end()
+        ))
+    }
+}
+
+fn parse_fps(s: &str) -> Result<u32, String> {
+    parse_in_range(s, 1..=MAX_FPS)
+}
+
+fn parse_crf(s: &str) -> Result<u32, String> {
+    parse_in_range(s, 0..=MAX_CRF)
 }
 
 /// Положительное конечное число секунд, можно дробное.
@@ -102,25 +129,7 @@ fn main() -> ExitCode {
         }
     };
     match cli.cmd {
-        Cmd::List { filter } => {
-            let all = list_windows();
-            let found = filter_windows(&all, filter.as_deref().unwrap_or(""));
-            if found.is_empty() {
-                println!("Ничего не найдено.");
-            }
-            for w in found {
-                let min = if w.minimized {
-                    "  [свёрнуто]"
-                } else {
-                    ""
-                };
-                println!(
-                    "{}  {}  {}x{}{}  «{}»",
-                    w.pid, w.process, w.width, w.height, min, w.title
-                );
-            }
-            ExitCode::SUCCESS
-        }
+        Cmd::List { filter } => run_list(filter.as_deref().unwrap_or("")),
         Cmd::Record {
             window,
             output,
@@ -142,6 +151,45 @@ fn main() -> ExitCode {
             border,
             audio,
         }),
+    }
+}
+
+/// Строка `list`: PID, процесс (если известен), размер, отметка свёрнутого окна, заголовок.
+fn list_line(w: &WindowInfo) -> String {
+    let mut line = w.pid.to_string();
+    if !w.process.is_empty() {
+        line.push_str("  ");
+        line.push_str(&w.process);
+    }
+    line.push_str(&format!("  {}x{}", w.width, w.height));
+    if w.minimized {
+        line.push_str("  [свёрнуто]");
+    }
+    line.push_str(&format!("  «{}»", w.title));
+    line
+}
+
+/// `list`: закрытый stdout (например, `wincap list | head`) — не ошибка, выход 0 без паники.
+fn run_list(filter: &str) -> ExitCode {
+    let all = list_windows();
+    let found = filter_windows(&all, filter);
+    let mut out = io::stdout().lock();
+    let printed = (|| {
+        if found.is_empty() {
+            writeln!(out, "Ничего не найдено.")?;
+        }
+        for w in &found {
+            writeln!(out, "{}", list_line(w))?;
+        }
+        out.flush()
+    })();
+    match printed {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Ошибка: не удалось вывести список окон: {e}.");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -289,8 +337,53 @@ fn second_ctrl_c_message(output: &std::path::Path, audio: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioOutcome, audio_suffix, parse_duration, second_ctrl_c_message};
+    use super::{
+        AudioOutcome, WindowInfo, audio_suffix, list_line, parse_crf, parse_duration, parse_fps,
+        second_ctrl_c_message,
+    };
     use std::path::Path;
+
+    fn win(process: &str, minimized: bool) -> WindowInfo {
+        WindowInfo {
+            hwnd: 1,
+            pid: 42,
+            process: process.into(),
+            title: "Блокнот".into(),
+            width: 800,
+            height: 600,
+            minimized,
+        }
+    }
+
+    #[test]
+    fn list_line_has_single_separators() {
+        assert_eq!(
+            list_line(&win("notepad.exe", false)),
+            "42  notepad.exe  800x600  «Блокнот»"
+        );
+        assert_eq!(
+            list_line(&win("notepad.exe", true)),
+            "42  notepad.exe  800x600  [свёрнуто]  «Блокнот»"
+        );
+        // Unknown process name: no doubled gap.
+        assert_eq!(list_line(&win("", false)), "42  800x600  «Блокнот»");
+    }
+
+    #[test]
+    fn fps_and_crf_ranges_are_checked_in_russian() {
+        assert_eq!(parse_fps("1"), Ok(1));
+        assert_eq!(parse_fps(" 240 "), Ok(240));
+        assert_eq!(
+            parse_fps("0"),
+            Err("допустимо от 1 до 240, указано 0".into())
+        );
+        assert!(parse_fps("241").unwrap_err().contains("от 1 до 240"));
+        assert!(parse_fps("-5").unwrap_err().contains("не целое"));
+        assert!(parse_fps("abc").unwrap_err().contains("«abc»"));
+        assert_eq!(parse_crf("0"), Ok(0));
+        assert_eq!(parse_crf("51"), Ok(51));
+        assert!(parse_crf("52").unwrap_err().contains("от 0 до 51"));
+    }
 
     #[test]
     fn audio_suffixes_are_distinct_and_empty_when_off() {

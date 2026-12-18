@@ -4,18 +4,22 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowInfo {
     // `width`/`height`: видимые границы окна в физических пикселях (как в кадре WGC, если
-    // процесс DPI aware). У свёрнутого окна — размер в развёрнутом виде (`rcNormalPosition`),
-    // а не размер иконки свёрнутого окна.
+    // процесс DPI aware). У свёрнутого окна — размер, с которым оно вернётся (`rcNormalPosition`
+    // или, если оно вернётся развёрнутым на весь экран, рабочая область его монитора), а не
+    // размер иконки свёрнутого окна.
     pub hwnd: isize,
     pub pid: u32,
     pub process: String,
@@ -125,7 +129,9 @@ fn describe(hwnd: HWND, procs: &HashMap<u32, String>) -> Option<WindowInfo> {
 }
 
 /// Прямоугольник для размера окна. Свёрнутое: положение в развёрнутом виде (`rcNormalPosition`,
-/// с невидимыми рамками изменения размера, поэтому на несколько пикселей больше кадра). Обычное:
+/// с невидимыми рамками изменения размера, поэтому на несколько пикселей больше кадра), а если
+/// окно вернётся развёрнутым на весь экран (`WPF_RESTORETOMAXIMIZED`), — рабочая область его
+/// монитора (видимые границы развёрнутого окна). Обычное:
 /// видимые границы DWM (`DWMWA_EXTENDED_FRAME_BOUNDS`, ровно то, что пишет WGC), иначе
 /// `GetWindowRect`.
 ///
@@ -140,6 +146,17 @@ unsafe fn window_size_rect(hwnd: HWND, minimized: bool) -> RECT {
                 ..Default::default()
             };
             if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                if wp.flags & WPF_RESTORETOMAXIMIZED == WPF_RESTORETOMAXIMIZED {
+                    // У свёрнутого окна монитор берётся по его положению до сворачивания.
+                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                        return mi.rcWork;
+                    }
+                }
                 return wp.rcNormalPosition;
             }
         } else {

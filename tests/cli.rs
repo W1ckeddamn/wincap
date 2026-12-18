@@ -36,6 +36,49 @@ fn record_rejects_zero_fps() {
         .unwrap();
     assert!(!out.status.success());
     assert!(stderr(&out).contains("fps"), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("допустимо от 1 до 240"),
+        "our own validation is in Russian: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn record_rejects_crf_out_of_range() {
+    let out = wincap()
+        .args(["record", "x", "--crf", "52"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("допустимо от 0 до 51"),
+        "stderr: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn list_into_a_closed_pipe_exits_quietly() {
+    use std::process::Stdio;
+    for filter in [None, Some("wincap-нет-такого-окна-7f3a9c")] {
+        let mut cmd = wincap();
+        cmd.arg("list").args(filter);
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The reader goes away before `list` prints anything (like `wincap list | head -0`).
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let err = stderr(&out);
+        assert!(
+            out.status.success(),
+            "filter {filter:?}: {:?}, stderr: {err}",
+            out.status
+        );
+        assert!(!err.contains("panicked"), "stderr: {err}");
+    }
 }
 
 #[test]

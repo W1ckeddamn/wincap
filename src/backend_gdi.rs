@@ -19,6 +19,7 @@ use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
 
 use crate::backend::{Shared, Source};
+use crate::cursor::CursorReader;
 
 /// `PW_RENDERFULLCONTENT`: рисовать окно целиком вместе с содержимым DWM (Windows 8.1+).
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
@@ -175,6 +176,8 @@ impl Drop for Surface {
 struct Grabber {
     surface: Option<Surface>,
     cropped: Vec<u8>,
+    /// Рисовать курсор на кадре (`None` — не рисовать).
+    cursor: Option<CursorReader>,
 }
 
 impl Grabber {
@@ -213,6 +216,11 @@ impl Grabber {
             return None;
         }
         crop_into(surface.pixels(), w, crop, &mut self.cropped);
+        if let Some(cursor) = self.cursor.as_mut() {
+            // Левый верхний угол кадра на рабочем столе: окно плюс срезанная невидимая рамка.
+            let origin = (window.left + crop.0 as i32, window.top + crop.1 as i32);
+            cursor.overlay(&mut self.cropped, crop.2, crop.3, origin);
+        }
         Some((&self.cropped, crop.2 as u32, crop.3 as u32))
     }
 }
@@ -254,6 +262,7 @@ impl Drop for GdiSource {
 pub(crate) fn start(
     hwnd: isize,
     fps: u32,
+    cursor: bool,
     shared: &Arc<Shared>,
 ) -> Result<Box<dyn Source>, String> {
     // SAFETY: проверка handle ничего не разыменовывает.
@@ -267,7 +276,10 @@ pub(crate) fn start(
         .name("wincap-gdi".into())
         .spawn(move || {
             let target = hwnd_of(hwnd);
-            let mut grabber = Grabber::default();
+            let mut grabber = Grabber {
+                cursor: cursor.then(CursorReader::default),
+                ..Default::default()
+            };
             while !flag.load(Ordering::SeqCst) {
                 let began = Instant::now();
                 // SAFETY: проверки состояния по handle.

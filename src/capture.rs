@@ -40,6 +40,17 @@ const ICONIC_FRAME_GRACE: Duration = Duration::from_secs(1);
 /// Окно свёрнуто дольше этого при включённой и не поставленной на паузу защите: предупреждение.
 const STUCK_ICONIC_WARNING: Duration = Duration::from_secs(1);
 /// Сколько ждать, что окно исчезнет, если поток захвата завершился сам (окно закрывается).
+/// Отладочная трассировка стадий остановки: `WINCAP_TRACE=1` печатает в stderr метки времени.
+/// Нужна, чтобы поймать редкое зависание при закрытии окна: по последней стадии видно, где оно.
+fn trace(stage: &str) {
+    use std::sync::OnceLock;
+    static ON: OnceLock<(bool, Instant)> = OnceLock::new();
+    let (on, t0) = ON.get_or_init(|| (std::env::var_os("WINCAP_TRACE").is_some(), Instant::now()));
+    if *on {
+        eprintln!("[trace {:>7.3}] {stage}", t0.elapsed().as_secs_f64());
+    }
+}
+
 const CAPTURE_EXIT_GRACE: Duration = Duration::from_millis(300);
 /// Сколько ждать, пока свёрнутое окно вернётся после `restore_now`.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -74,6 +85,8 @@ pub struct RecordOptions {
     pub fragment: bool,
     /// Во сколько раз уменьшить кадр (`--scale`, `1.0` — не менять).
     pub scale: f64,
+    /// Рисовать курсор мыши в записи (`--no-cursor` выключает).
+    pub cursor: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -400,9 +413,13 @@ fn black_hint(backend: CaptureBackend) -> &'static str {
 /// Запускает источник кадров выбранного режима.
 fn start_source(opts: &RecordOptions, shared: &Arc<Shared>) -> Result<Box<dyn Source>, String> {
     match opts.backend {
-        CaptureBackend::Wgc => crate::backend_wgc::start(opts.hwnd, opts.border, shared),
-        CaptureBackend::Gdi => crate::backend_gdi::start(opts.hwnd, opts.fps, shared),
-        CaptureBackend::Dxgi => crate::backend_dxgi::start(opts.hwnd, opts.fps, shared),
+        CaptureBackend::Wgc => {
+            crate::backend_wgc::start(opts.hwnd, opts.border, opts.cursor, shared)
+        }
+        CaptureBackend::Gdi => crate::backend_gdi::start(opts.hwnd, opts.fps, opts.cursor, shared),
+        CaptureBackend::Dxgi => {
+            crate::backend_dxgi::start(opts.hwnd, opts.fps, opts.cursor, shared)
+        }
     }
 }
 
@@ -640,10 +657,14 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     {
         return Err(encode_err(err));
     }
+    trace(&format!("stop: {reason:?}, останавливаю захват"));
     let capture_error = (reason == StopReason::CaptureFailed).then(|| capture.take_error());
     drop(capture);
+    trace("захват остановлен, закрываю кодировщик");
     encoder.finish().map_err(encode_err)?;
+    trace("кодировщик закрыт, снимаю защиту окна");
     drop(keep_alive);
+    trace("защита снята, останавливаю звук");
     // Видео дописано: остановить звук, склеить или применить правила сбоя.
     let (audio, video) = match audio {
         Some(a) => {
@@ -655,6 +676,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         None => (AudioOutcome::Off, opts.output.clone()),
     };
 
+    trace("звук обработан, готово");
     if let Some(e) = capture_error {
         return Err(CaptureError::Capture(format!(
             "поток захвата остановился, а окно осталось открытым: {e}. Записанное ({frames} \

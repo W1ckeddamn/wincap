@@ -71,12 +71,17 @@ impl Source for WgcSource {
 pub(crate) fn start(
     hwnd: isize,
     border: bool,
+    cursor: bool,
     shared: &Arc<Shared>,
 ) -> Result<Box<dyn Source>, String> {
     let start = |border: DrawBorderSettings| {
         Handler::start_free_threaded(Settings::new(
             Window::from_raw_hwnd(hwnd as *mut _),
-            CursorCaptureSettings::Default,
+            if cursor {
+                CursorCaptureSettings::Default
+            } else {
+                CursorCaptureSettings::WithoutCursor
+            },
             border,
             SecondaryWindowSettings::Default,
             MinimumUpdateIntervalSettings::Default,

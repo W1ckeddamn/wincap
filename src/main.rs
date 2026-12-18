@@ -91,6 +91,9 @@ enum Cmd {
         /// Если окна ещё нет, ждать его появления до этого числа секунд (по умолчанию не ждать)
         #[arg(long, value_name = "СЕКУНДЫ", value_parser = parse_duration)]
         wait: Option<Duration>,
+        /// Не рисовать курсор мыши в записи
+        #[arg(long)]
+        no_cursor: bool,
     },
     /// Проверить окружение без записи: ffmpeg, захват окон, рамку, кодек и звук
     Doctor {
@@ -194,6 +197,7 @@ fn main() -> ExitCode {
             no_fragment,
             scale,
             wait,
+            no_cursor,
         } => run_record(RecordArgs {
             window,
             output: output.unwrap_or_else(default_output),
@@ -210,6 +214,7 @@ fn main() -> ExitCode {
             fragment: !no_fragment,
             scale,
             wait,
+            cursor: !no_cursor,
         }),
         Cmd::Doctor { codec } => run_doctor(&codec),
     }
@@ -307,6 +312,7 @@ struct RecordArgs {
     fragment: bool,
     scale: f64,
     wait: Option<Duration>,
+    cursor: bool,
 }
 
 /// Код выхода: 0, если записан хотя бы один кадр (в том числе когда окно закрылось посреди
@@ -401,6 +407,7 @@ fn run_record(a: RecordArgs) -> ExitCode {
         preset: a.preset.clone(),
         fragment: a.fragment,
         scale: a.scale,
+        cursor: a.cursor,
     };
     match record(opts, stop) {
         Ok(s) => {

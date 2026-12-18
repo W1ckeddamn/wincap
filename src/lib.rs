@@ -5,6 +5,7 @@ mod backend_gdi;
 mod backend_wgc;
 pub mod capture;
 pub mod capture_audio;
+mod cursor;
 pub mod doctor;
 pub mod encode;
 pub mod frames;

@@ -35,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow}
 use windows::core::Interface;
 
 use crate::backend::{Shared, Source};
+use crate::cursor::CursorReader;
 
 /// Сколько раз пробуем заново открыть дублирование после потери доступа (смена режима экрана,
 /// экран блокировки) до того, как сдаться.
@@ -353,6 +354,7 @@ pub(crate) fn probe_primary() -> Result<(), String> {
 pub(crate) fn start(
     hwnd: isize,
     fps: u32,
+    cursor: bool,
     shared: &Arc<Shared>,
 ) -> Result<Box<dyn Source>, String> {
     let target = hwnd_of(hwnd);
@@ -367,7 +369,7 @@ pub(crate) fn start(
     let (flag, shared) = (stop.clone(), shared.clone());
     let thread = thread::Builder::new()
         .name("wincap-dxgi".into())
-        .spawn(move || run(hwnd, timeout_ms, first, &flag, &shared))
+        .spawn(move || run(hwnd, timeout_ms, first, cursor, &flag, &shared))
         .map_err(|e| format!("не удалось запустить поток захвата dxgi: {e}"))?;
     Ok(Box::new(DxgiSource {
         stop,
@@ -379,12 +381,14 @@ fn run(
     hwnd: isize,
     timeout_ms: u32,
     first: Duplication,
+    cursor: bool,
     stop: &AtomicBool,
     shared: &Shared,
 ) -> Result<(), String> {
     let target = hwnd_of(hwnd);
     let mut duplication = Some(first);
     let mut pixels = Vec::new();
+    let mut cursor = cursor.then(CursorReader::default);
     while !stop.load(Ordering::SeqCst) {
         // SAFETY: проверки состояния по handle.
         if !unsafe { IsWindow(Some(target)) }.as_bool() {
@@ -415,7 +419,17 @@ fn run(
         };
         let began = Instant::now();
         match dup.next(window, timeout_ms, &mut pixels) {
-            Ok(Some((w, h))) => shared.publish(&pixels, w, h),
+            Ok(Some((w, h))) => {
+                if let Some(c) = cursor.as_mut()
+                    && let Some((x, y, _, _)) = window_region(window, dup.area)
+                {
+                    // Левый верхний угол кадра на рабочем столе: область окна на мониторе плюс
+                    // смещение самого монитора.
+                    let origin = (dup.area.left + x as i32, dup.area.top + y as i32);
+                    c.overlay(&mut pixels, w as usize, h as usize, origin);
+                }
+                shared.publish(&pixels, w, h)
+            }
             Ok(None) => {}
             Err(Access::Lost) => duplication = None,
             Err(Access::Fatal(e)) => return Err(e),

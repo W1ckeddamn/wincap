@@ -111,6 +111,11 @@ impl TestWindow {
         Self::create_ex(name, WS_OVERLAPPEDWINDOW, WS_EX_TOPMOST)
     }
 
+    /// Чёрное безрамочное окно поверх остальных.
+    fn new_black_topmost(name: &str) -> TestWindow {
+        Self::create_ex(name, WS_POPUP, WS_EX_TOPMOST)
+    }
+
     fn create(name: &str, style: WINDOW_STYLE) -> TestWindow {
         Self::create_ex(name, style, WINDOW_EX_STYLE(0))
     }
@@ -479,8 +484,18 @@ impl Recording {
             }
             if started.elapsed() > max {
                 let _ = self.child.kill();
+                // После kill труба закрывается и поток stderr завершается.
+                let stderr = self
+                    .stderr
+                    .take()
+                    .map(|t| t.join().unwrap_or_default())
+                    .unwrap_or_default();
+                for line in self.lines.try_iter() {
+                    self.stdout.push_str(&line);
+                    self.stdout.push('\n');
+                }
                 panic!(
-                    "wincap did not exit within {max:?}; stdout:\n{}",
+                    "wincap did not exit within {max:?}; stdout:\n{}\nstderr:\n{stderr}",
                     self.stdout
                 );
             }
@@ -723,6 +738,7 @@ fn stop_flag_finalises_file() {
             preset: None,
             fragment: true,
             scale: 1.0,
+            cursor: true,
         },
         stop,
     )
@@ -1315,6 +1331,7 @@ fn audio_for_missing_process_keeps_video() {
             preset: None,
             fragment: true,
             scale: 1.0,
+            cursor: true,
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -1364,6 +1381,7 @@ fn stop_flag_with_audio_finalises_file() {
             preset: None,
             fragment: true,
             scale: 1.0,
+            cursor: true,
         },
         stop,
     )
@@ -1525,6 +1543,7 @@ fn record_in_process(win: &TestWindow, out: &Path, secs: u64, audio: bool) -> Re
             preset: None,
             fragment: true,
             scale: 1.0,
+            cursor: true,
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -1606,7 +1625,10 @@ fn closing_window_mid_recording_with_audio_finalises_file() {
     let _lock = audio_lock();
     let win = TestWindow::new("closeaudio");
     let files = AudioOut::new("closeaudio.mp4");
-    let mut rec = spawn(audio_cmd(&win, &files.out, "10"));
+    // Трассировка стадий остановки: если когда-нибудь опять зависнет, в панике будет видно где.
+    let mut cmd = audio_cmd(&win, &files.out, "10");
+    cmd.env("WINCAP_TRACE", "1");
+    let mut rec = spawn(cmd);
     rec.wait_started();
     thread::sleep(Duration::from_millis(1500));
     win.close();
@@ -1890,4 +1912,102 @@ fn wait_gives_up_with_the_usual_error_when_the_window_never_comes() {
     let (code, _out, err) = spawn(cmd).finish_code(Duration::from_secs(20));
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("не найдено"), "{err}");
+}
+
+/// Brightest channel value in a 24x24 block around the window centre of frame `n`.
+fn centre_brightness(t: &Tools, file: &Path, n: u32) -> u8 {
+    let out = Command::new(&t.ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args([
+            "-vf",
+            &format!("select=eq(n\\,{n}),crop=24:24:iw/2-2:ih/2-2"),
+            "-fps_mode",
+            "passthrough",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.stdout.is_empty(), "no frame {n}");
+    *out.stdout.iter().max().unwrap()
+}
+
+/// Puts the real mouse pointer over the middle of `win` and restores it on drop.
+struct PointerOver(windows::Win32::Foundation::POINT);
+
+impl PointerOver {
+    fn centre_of(win: &TestWindow) -> PointerOver {
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, SetCursorPos};
+        let mut old = windows::Win32::Foundation::POINT::default();
+        let mut r = RECT::default();
+        // SAFETY: plain queries and a pointer move on our own test window.
+        unsafe {
+            GetCursorPos(&mut old).unwrap();
+            GetWindowRect(win.h(), &mut r).unwrap();
+            SetCursorPos((r.left + r.right) / 2, (r.top + r.bottom) / 2).unwrap();
+        }
+        PointerOver(old)
+    }
+}
+
+impl Drop for PointerOver {
+    fn drop(&mut self) {
+        // SAFETY: puts the pointer back where the user had it.
+        let _ =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(self.0.x, self.0.y) };
+    }
+}
+
+fn cursor_shows_up_in(mode: &str) {
+    let t = tools_or_skip!();
+    let _dxgi = dxgi_lock();
+    let win = TestWindow::new_black_topmost(&format!("cur{mode}"));
+    let _ptr = PointerOver::centre_of(&win);
+    thread::sleep(Duration::from_millis(300));
+    let with = out_path(&format!("cursor-{mode}-on"));
+    let without = out_path(&format!("cursor-{mode}-off"));
+    let run = |out: &Path, extra: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+        cmd.args(["record", &win.title, "-d", "1", "--capture", mode])
+            .args(extra)
+            .arg("-o")
+            .arg(out);
+        let (ok, stdout, stderr) = spawn(cmd).finish(Duration::from_secs(20));
+        assert!(ok, "{stdout}\n{stderr}");
+    };
+    run(&with, &[]);
+    run(&without, &["--no-cursor"]);
+    let (on, off) = (
+        centre_brightness(&t, &with, 10),
+        centre_brightness(&t, &without, 10),
+    );
+    eprintln!("{mode}: brightest near the pointer: with {on}, without {off}");
+    assert!(on > 150, "the pointer must be visible, got {on}");
+    assert!(off < 60, "--no-cursor must leave a black window, got {off}");
+}
+
+/// Moves the real mouse pointer for about three seconds, so it does not run by default:
+/// `cargo test --test record_e2e cursor -- --ignored --test-threads=1`.
+#[test]
+#[ignore = "moves the real mouse pointer"]
+fn cursor_is_drawn_in_gdi_mode() {
+    cursor_shows_up_in("gdi");
+}
+
+#[test]
+#[ignore = "moves the real mouse pointer"]
+fn cursor_is_drawn_in_dxgi_mode() {
+    cursor_shows_up_in("dxgi");
+}
+
+#[test]
+#[ignore = "moves the real mouse pointer"]
+fn cursor_is_drawn_in_wgc_mode() {
+    cursor_shows_up_in("wgc");
 }

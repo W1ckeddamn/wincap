@@ -17,6 +17,9 @@ pub struct EncodeOptions {
     pub crf: u32,
     pub codec: String,
     pub output: PathBuf,
+    /// Переменная частота кадров (`--vfr`): ffmpeg ставит метки времени по моменту получения
+    /// кадра, `fps` тогда лишь верхняя граница частоты, которую выдерживает вызывающий.
+    pub vfr: bool,
 }
 
 #[derive(Debug)]
@@ -172,21 +175,32 @@ pub(crate) fn file_arg(path: &Path) -> OsString {
 
 pub fn build_args(o: &EncodeOptions) -> Vec<OsString> {
     let (ew, eh) = output_size(o.width, o.height);
-    let args: Vec<String> = vec![
-        "-loglevel".to_string(),
-        "error".into(),
+    let mut args: Vec<String> = vec!["-loglevel".to_string(), "error".into()];
+    if o.vfr {
+        // Метка времени кадра — момент, когда ffmpeg его прочитал; частоту не навязываем.
+        args.extend(["-use_wallclock_as_timestamps".into(), "1".into()]);
+    }
+    args.extend([
         "-f".into(),
         "rawvideo".into(),
         "-pix_fmt".into(),
         "bgra".into(),
         "-s".into(),
         format!("{}x{}", o.width, o.height),
-        "-r".into(),
-        o.fps.to_string(),
+    ]);
+    if !o.vfr {
+        args.extend(["-r".into(), o.fps.to_string()]);
+    }
+    args.extend([
         "-i".into(),
         "-".into(),
         "-vf".into(),
         format!("crop={ew}:{eh}:0:0"),
+    ]);
+    if o.vfr {
+        args.extend(["-fps_mode".into(), "vfr".into()]);
+    }
+    args.extend([
         "-c:v".into(),
         o.codec.clone(),
         "-crf".into(),
@@ -194,7 +208,7 @@ pub fn build_args(o: &EncodeOptions) -> Vec<OsString> {
         "-pix_fmt".into(),
         "yuv420p".into(),
         "-y".into(),
-    ];
+    ]);
     let mut args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
     args.push(file_arg(&o.output));
     args

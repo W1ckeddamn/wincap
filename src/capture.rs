@@ -62,6 +62,8 @@ pub struct RecordOptions {
     pub pid: u32,
     /// Способ захвата кадров (`--capture`).
     pub backend: CaptureBackend,
+    /// Переменная частота кадров (`--vfr`): неизменившиеся кадры не пишутся.
+    pub vfr: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -484,6 +486,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         crf: opts.crf,
         codec: opts.codec.clone(),
         output: video_target,
+        vfr: opts.vfr,
     };
     let encode_err = |err| CaptureError::Encode {
         err,
@@ -502,6 +505,9 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     let mut frame: Vec<u8> = Vec::new();
     let mut frame_real = false;
     let mut frame_seq = 0u64;
+    // `--vfr`: последний записанный кадр и признак «с тех пор изменилось».
+    let mut last_written: Vec<u8> = Vec::new();
+    let mut dirty = true;
     let mut frames = 0u64;
     // Нулевой кадр видео соответствует этому моменту (по нему считается смещение звука).
     let started = Instant::now();
@@ -547,18 +553,28 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
                     frame_seq = latest.seq;
                     frame_real = frame_is_real(latest.data.len(), latest.width, latest.height);
                     frame = fit_frame(&latest.data, latest.width, latest.height, width, height);
+                    if opts.vfr {
+                        dirty = frame != last_written;
+                    }
                 }
             }
             for _ in 0..due {
-                if let Err(err) = encoder.write_frame(&frame) {
-                    // ffmpeg, скорее всего, умер: его код выхода объясняет больше, чем труба.
-                    let err = match encoder.finish() {
-                        Err(e @ EncodeError::FfmpegFailed(_)) => e,
-                        _ => err,
-                    };
-                    return Err(encode_err(err));
+                // С `--vfr` неизменившийся кадр не пишется (первый пишется всегда).
+                if !opts.vfr || dirty || frames == 0 {
+                    if let Err(err) = encoder.write_frame(&frame) {
+                        // ffmpeg, скорее всего, умер: его код выхода объясняет больше, чем труба.
+                        let err = match encoder.finish() {
+                            Err(e @ EncodeError::FfmpegFailed(_)) => e,
+                            _ => err,
+                        };
+                        return Err(encode_err(err));
+                    }
+                    frames += 1;
+                    if opts.vfr {
+                        dirty = false;
+                        last_written.clone_from(&frame);
+                    }
                 }
-                frames += 1;
                 // Заглушка вместо пустого кадра — не признак DRM, детектор её не видит.
                 if frame_real && black.push(&frame) && !black_warning {
                     black_warning = true;
@@ -593,6 +609,15 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         thread::sleep(interval);
     };
 
+    // С `--vfr` последний кадр пишется ещё раз в момент остановки: так его длительность
+    // доходит до конца записи, а не обрывается на последнем изменении.
+    if opts.vfr
+        && frames > 0
+        && !frame.is_empty()
+        && let Err(err) = encoder.write_frame(&frame)
+    {
+        return Err(encode_err(err));
+    }
     let capture_error = (reason == StopReason::CaptureFailed).then(|| capture.take_error());
     drop(capture);
     encoder.finish().map_err(encode_err)?;
@@ -623,7 +648,11 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     }
     Ok(RecordSummary {
         frames,
-        seconds: frames as f64 / f64::from(opts.fps),
+        seconds: if opts.vfr {
+            started.elapsed().as_secs_f64()
+        } else {
+            frames as f64 / f64::from(opts.fps)
+        },
         black_warning,
         audio,
         video,

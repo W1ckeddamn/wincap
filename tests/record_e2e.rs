@@ -702,6 +702,7 @@ fn stop_flag_finalises_file() {
             audio: false,
             pid: 0,
             backend: Default::default(),
+            vfr: false,
         },
         stop,
     )
@@ -1290,6 +1291,7 @@ fn audio_for_missing_process_keeps_video() {
             // PIDs are multiples of 4; this one is never handed out.
             pid: u32::MAX - 2,
             backend: Default::default(),
+            vfr: false,
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -1335,6 +1337,7 @@ fn stop_flag_with_audio_finalises_file() {
             audio: true,
             pid: std::process::id(),
             backend: Default::default(),
+            vfr: false,
         },
         stop,
     )
@@ -1492,6 +1495,7 @@ fn record_in_process(win: &TestWindow, out: &Path, secs: u64, audio: bool) -> Re
             audio,
             pid: std::process::id(),
             backend: Default::default(),
+            vfr: false,
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -1678,4 +1682,74 @@ fn dxgi_mode_survives_the_window_closing() {
     assert!(ok, "{stdout}\n{stderr}");
     assert!(stdout.contains("Окно закрыто"), "{stdout}");
     assert!(probe(&t, &file).frames > 10);
+}
+
+fn spawn_record_vfr(title: &str, out: &Path, secs: &str) -> Recording {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+    cmd.args(["record", title, "-d", secs, "--fps", &FPS.to_string()])
+        .args(["--vfr", "-o"])
+        .arg(out);
+    spawn(cmd)
+}
+
+#[test]
+fn vfr_skips_frames_of_a_static_window_but_keeps_the_full_duration() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new_black("vfrstatic");
+    let file = out_path("vfrstatic");
+    let (ok, stdout, stderr) =
+        spawn_record_vfr(&win.title, &file, "3").finish(Duration::from_secs(20));
+    assert!(ok, "{stdout}\n{stderr}");
+    let p = probe(&t, &file);
+    // 3 s at 30 fps would be 90 frames; a static window needs only a handful (first frame,
+    // the closing duplicate and whatever the capture delivers while settling).
+    assert!(p.frames >= 2 && p.frames <= 12, "frames: {}", p.frames);
+    // ...but the clip still lasts as long as the recording did.
+    assert!(
+        (p.duration - 3.0).abs() < 0.5,
+        "duration {} should be about 3 s",
+        p.duration
+    );
+}
+
+#[test]
+fn vfr_keeps_frames_of_a_changing_window() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new("vfrmoving");
+    let file = out_path("vfrmoving");
+    let (ok, stdout, stderr) =
+        spawn_record_vfr(&win.title, &file, "3").finish(Duration::from_secs(20));
+    assert!(ok, "{stdout}\n{stderr}");
+    let p = probe(&t, &file);
+    // The test window repaints every 50 ms, so most ticks have a new picture.
+    assert!(p.frames >= 30, "frames: {}", p.frames);
+    assert!((p.duration - 3.0).abs() < 0.5, "duration {}", p.duration);
+}
+
+#[test]
+fn vfr_with_audio_muxes_a_clip_of_the_right_length() {
+    let t = tools_or_skip!();
+    let _lock = audio_lock();
+    let win = TestWindow::new_black("vfraudio");
+    let files = AudioOut::new("vfraudio.mp4");
+    let mut cmd = audio_cmd(&win, &files.out, "3");
+    cmd.arg("--vfr");
+    let (code, stdout, stderr) = spawn(cmd).finish_code(Duration::from_secs(25));
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    files.assert_no_temp_files();
+    let p = probe(&t, &files.out);
+    assert!(
+        p.frames <= 12,
+        "static window: few frames, got {}",
+        p.frames
+    );
+    assert_near(p.duration, 3.0, 0.5, "duration");
+    assert_decodes_cleanly(&t, &files.out);
+    if audio_unavailable(&stderr) {
+        eprintln!("SKIP (sound part): process audio capture is not available here: {stderr}");
+        return;
+    }
+    // Audio ends with the video (apad + -shortest), so both streams last about the same.
+    let a = probe_audio(&t, &files.out).expect("audio stream");
+    assert_near(a.duration, p.duration, 0.4, "audio vs video duration");
 }

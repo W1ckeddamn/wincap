@@ -15,6 +15,7 @@ fn opts(width: u32, height: u32) -> EncodeOptions {
         crf: 20,
         codec: "libx264".to_string(),
         output: PathBuf::from("out.mp4"),
+        vfr: false,
     }
 }
 
@@ -325,4 +326,35 @@ fn dead_ffmpeg_is_reported_as_such_and_finish_gives_its_code() {
         Err(EncodeError::FfmpegFailed(code)) => assert_ne!(code, 0),
         other => panic!("expected FfmpegFailed, got {other:?}"),
     }
+}
+
+#[test]
+fn vfr_uses_wallclock_timestamps_and_no_fixed_input_rate() {
+    let mut o = opts(640, 480);
+    o.vfr = true;
+    let args = build_args(&o);
+    assert!(
+        has_pair(&args, "-use_wallclock_as_timestamps", "1"),
+        "{args:?}"
+    );
+    assert!(has_pair(&args, "-fps_mode", "vfr"), "{args:?}");
+    assert!(
+        !args.iter().any(|a| a == "-r"),
+        "no fixed input rate: {args:?}"
+    );
+    // Wallclock must be an input option: before `-i`.
+    let pos = |k: &str| args.iter().position(|a| a == k).unwrap();
+    assert!(pos("-use_wallclock_as_timestamps") < pos("-i"));
+    assert!(pos("-fps_mode") > pos("-i"));
+}
+
+#[test]
+fn constant_rate_keeps_the_fixed_input_rate_and_no_vfr_flags() {
+    let args = build_args(&opts(640, 480));
+    assert!(has_pair(&args, "-r", "30"), "{args:?}");
+    assert!(
+        !args
+            .iter()
+            .any(|a| a == "-fps_mode" || a == "-use_wallclock_as_timestamps")
+    );
 }

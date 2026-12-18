@@ -390,6 +390,7 @@ fn probe_codec(ffmpeg: &Path, codec: &str) -> Probe {
         crf: DEFAULT_CRF,
         codec: codec.into(),
         output: tmp.0.clone(),
+        vfr: false,
     };
     let frame = vec![0x80u8; (PROBE_SIZE * PROBE_SIZE * 4) as usize];
     run_ffmpeg(ffmpeg, &build_args(&opts), frame, PROBE_TIMEOUT)

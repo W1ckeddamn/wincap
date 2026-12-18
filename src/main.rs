@@ -70,6 +70,10 @@ enum Cmd {
         /// пишет то, что видно на экране: перекрытое окно покажет окно сверху)
         #[arg(long, value_enum, default_value_t = CaptureBackend::Wgc)]
         capture: CaptureBackend,
+        /// Переменная частота кадров: не писать неизменившиеся кадры (файл меньше, нагрузка ниже
+        /// на статичном окне); --fps тогда задаёт верхнюю границу частоты
+        #[arg(long)]
+        vfr: bool,
     },
     /// Проверить окружение без записи: ffmpeg, захват окон, рамку, кодек и звук
     Doctor {
@@ -155,6 +159,7 @@ fn main() -> ExitCode {
             border,
             audio,
             capture,
+            vfr,
         } => run_record(RecordArgs {
             window,
             output,
@@ -166,6 +171,7 @@ fn main() -> ExitCode {
             border,
             audio,
             capture,
+            vfr,
         }),
         Cmd::Doctor { codec } => run_doctor(&codec),
     }
@@ -243,6 +249,7 @@ struct RecordArgs {
     border: bool,
     audio: bool,
     capture: CaptureBackend,
+    vfr: bool,
 }
 
 /// Код выхода: 0, если записан хотя бы один кадр (в том числе когда окно закрылось посреди
@@ -321,6 +328,7 @@ fn run_record(a: RecordArgs) -> ExitCode {
         audio: a.audio,
         pid: target.pid,
         backend: a.capture,
+        vfr: a.vfr,
     };
     match record(opts, stop) {
         Ok(s) => {

@@ -2124,3 +2124,42 @@ fn audio_clock_drift_measurement() {
     assert!(summary.nonzero, "the tone was not captured");
     assert!(delta.abs() < 1.0, "audio length off by {delta:.3} s");
 }
+
+/// Tone 5 s, silence 5 s, tone 5 s: does the recorded audio keep the gap (length == wall time)
+/// or are silent stretches dropped, which would shift later sound earlier than the video?
+#[test]
+#[ignore = "15 s measurement, plays a tone"]
+fn audio_keeps_pauses_in_the_sound() {
+    use std::time::Instant;
+    use wincap::audio::AudioRecorder;
+    let _lock = audio_lock();
+    let wav = std::env::temp_dir().join(format!("wincap-gap-{}.wav", std::process::id()));
+    let first = tone_or_skip!();
+    let rec = match AudioRecorder::start(std::process::id(), &wav) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SKIP: process audio capture unavailable: {e}");
+            return;
+        }
+    };
+    let started = Instant::now();
+    thread::sleep(Duration::from_secs(5));
+    drop(first);
+    thread::sleep(Duration::from_secs(5));
+    let second = tone_or_skip!();
+    thread::sleep(Duration::from_secs(5));
+    let wall = started.elapsed().as_secs_f64();
+    let summary = rec.stop().expect("stop");
+    drop(second);
+    let audio_secs = summary.samples as f64 / 2.0 / 48_000.0;
+    eprintln!(
+        "GAPS wall {wall:.3} s, audio {audio_secs:.3} s, delta {:+.3} s, blocks {}",
+        audio_secs - wall,
+        summary.blocks
+    );
+    let _ = std::fs::remove_file(&wav);
+    assert!(
+        (audio_secs - wall).abs() < 0.2,
+        "pauses must stay in the audio: {audio_secs:.3} s of sound for {wall:.3} s"
+    );
+}

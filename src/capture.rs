@@ -251,7 +251,7 @@ fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
 
 /// Причина остановки основного цикла.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopReason {
+pub(crate) enum StopReason {
     /// Флаг `stop` (Ctrl+C).
     Requested,
     /// Истекла `--duration`.
@@ -264,7 +264,7 @@ pub enum StopReason {
 
 /// Решает, пора ли остановиться. Приоритет: окно пропало, затем сбой захвата, затем флаг,
 /// затем длительность.
-pub fn stop_reason(
+pub(crate) fn stop_reason(
     stop_requested: bool,
     window_closed: bool,
     capture_failed: bool,
@@ -285,7 +285,7 @@ pub fn stop_reason(
 }
 
 /// Пауза основного цикла: половина интервала кадра, от 1 до 15 мс.
-pub fn poll_interval(fps: u32) -> Duration {
+pub(crate) fn poll_interval(fps: u32) -> Duration {
     let half = Duration::from_secs(1) / fps.max(1) / 2;
     half.clamp(Duration::from_millis(1), Duration::from_millis(15))
 }
@@ -294,6 +294,96 @@ pub fn poll_interval(fps: u32) -> Duration {
 /// `fit_frame` подставит чёрный кадр-заглушку (его нельзя считать «чёрным кадром окна»).
 fn frame_is_real(data_len: usize, width: u32, height: u32) -> bool {
     width > 0 && height > 0 && data_len >= width as usize * height as usize * 4
+}
+
+/// Решение [`SizeGate`] на очередном шаге ожидания первого кадра.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// Размер видео определён.
+    Size((u32, u32)),
+    /// Ждать дальше.
+    Wait,
+    /// Пригодного кадра не было до срока: [`CaptureError::NoFrames`].
+    TimedOut,
+}
+
+/// Кадр годится для размера видео: не меньше 2x2.
+fn big_enough(size: (u32, u32)) -> bool {
+    size.0 >= 2 && size.1 >= 2
+}
+
+/// Выбор размера видео по первым кадрам. Размер фиксируется по первому кадру не меньше 2x2,
+/// пришедшему, пока окно НЕ свёрнуто: это настоящий размер, а не размер свёрнутого окна. Пока
+/// окно свёрнуто, срок не идёт; после возврата окна [`ICONIC_FRAME_GRACE`] не принимаются
+/// кадры тех размеров, что приходили, пока оно было свёрнуто (запоздавший кадр свёрнутого окна).
+/// Когда этот срок прошёл, берётся последний кадр, даже если его размер уже встречался: окно
+/// могло вернуться неподвижным, и нового кадра не будет (при другом размере после возврата
+/// захват присылает новый кадр, и он принимается сразу).
+struct SizeGate {
+    /// Номер последнего рассмотренного кадра (0 — кадров не было).
+    seen_seq: u64,
+    /// Размер последнего рассмотренного кадра.
+    latest: (u32, u32),
+    iconic_sizes: Vec<(u32, u32)>,
+    /// Окно было свёрнуто во время ожидания.
+    was_iconic: bool,
+    /// Когда окно вернулось после последнего сворачивания.
+    restored_at: Option<Instant>,
+    deadline: Instant,
+}
+
+impl SizeGate {
+    fn new(now: Instant) -> SizeGate {
+        SizeGate {
+            seen_seq: 0,
+            latest: (0, 0),
+            iconic_sizes: Vec::new(),
+            was_iconic: false,
+            restored_at: None,
+            deadline: now + FIRST_FRAME_TIMEOUT,
+        }
+    }
+
+    /// Окно свёрнуто; последний кадр захвата — `seq` размера `size`.
+    fn iconic(&mut self, seq: u64, size: (u32, u32)) {
+        self.was_iconic = true;
+        self.restored_at = None;
+        if seq > self.seen_seq {
+            self.seen_seq = seq;
+            self.latest = size;
+            if !self.iconic_sizes.contains(&size) {
+                self.iconic_sizes.push(size);
+            }
+        }
+    }
+
+    /// Окно не свёрнуто; последний кадр захвата — `seq` размера `size`.
+    fn visible(&mut self, now: Instant, seq: u64, size: (u32, u32)) -> Gate {
+        if self.was_iconic && self.restored_at.is_none() {
+            self.restored_at = Some(now);
+            self.deadline = now + FIRST_FRAME_TIMEOUT;
+        }
+        let in_grace = self
+            .restored_at
+            .is_some_and(|t| now.duration_since(t) < ICONIC_FRAME_GRACE);
+        if seq > self.seen_seq {
+            self.seen_seq = seq;
+            self.latest = size;
+            let stale = in_grace && self.iconic_sizes.contains(&size);
+            if big_enough(size) && !stale {
+                return Gate::Size(size);
+            }
+        }
+        // Срок недоверия прошёл, а нового размера нет: последний кадр и есть настоящий.
+        if self.restored_at.is_some() && !in_grace && big_enough(self.latest) {
+            return Gate::Size(self.latest);
+        }
+        if now >= self.deadline {
+            Gate::TimedOut
+        } else {
+            Gate::Wait
+        }
+    }
 }
 
 /// Первое сообщение об ожидании свёрнутого окна.
@@ -305,6 +395,27 @@ fn print_waiting_for_restore(keep_alive: bool) {
             "Окно свёрнуто, а защита отключена (--no-keep-alive) — жду, пока окно развернут; \
              запись начнётся после этого."
         );
+    }
+}
+
+/// Включает защиту от сворачивания и печатает об этом строку; сбой — предупреждение, запись
+/// идёт без защиты.
+fn start_keep_alive(hwnd: isize) -> Option<KeepAlive> {
+    match KeepAlive::start(hwnd) {
+        Ok(ka) => {
+            if ka.hotkey_registered() {
+                println!("Защита от сворачивания включена. Ctrl+Alt+P — пауза/продолжение.");
+            } else {
+                println!(
+                    "Защита от сворачивания включена (Ctrl+Alt+P занята другой программой, пауза недоступна)."
+                );
+            }
+            Some(ka)
+        }
+        Err(e) => {
+            eprintln!("Предупреждение: защита от сворачивания не включена: {e}.");
+            None
+        }
     }
 }
 
@@ -320,26 +431,10 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     let stopped = || stop.load(Ordering::SeqCst);
 
     // Защита снимается последней: объявлена первой, значит удаляется последней.
-    let keep_alive = if opts.keep_alive {
-        match KeepAlive::start(opts.hwnd) {
-            Ok(ka) => {
-                if ka.hotkey_registered() {
-                    println!("Защита от сворачивания включена. Ctrl+Alt+P — пауза/продолжение.");
-                } else {
-                    println!(
-                        "Защита от сворачивания включена (Ctrl+Alt+P занята другой программой, пауза недоступна)."
-                    );
-                }
-                Some(ka)
-            }
-            Err(e) => {
-                eprintln!("Предупреждение: защита от сворачивания не включена: {e}.");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let keep_alive = opts
+        .keep_alive
+        .then(|| start_keep_alive(opts.hwnd))
+        .flatten();
 
     if window_iconic(opts.hwnd) && keep_alive.is_some() {
         println!("Окно свёрнуто — возвращаю его, чтобы запись не замёрзла.");
@@ -396,14 +491,10 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         capture.finished() && !window_gone() && !wait_for(CAPTURE_EXIT_GRACE, window_gone)
     };
 
-    // Размер видео фиксируется по первому кадру не меньше 2x2, пришедшему, пока окно НЕ
-    // свёрнуто: это настоящий размер, а не размер свёрнутого окна. Пока окно свёрнуто,
-    // ждём без ограничения времени (до возврата окна, его закрытия или Ctrl+C).
-    let mut first_seq = 0;
-    let mut deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    // Размер видео — по первому настоящему кадру (см. `SizeGate`). Пока окно свёрнуто, ждём
+    // без ограничения времени (до возврата окна, его закрытия или Ctrl+C).
+    let mut gate = SizeGate::new(Instant::now());
     let mut waiting_printed = false;
-    let mut iconic_sizes: Vec<(u32, u32)> = Vec::new();
-    let mut restored_at: Option<Instant> = None;
     let (width, height) = loop {
         if stopped() {
             return Err(CaptureError::StoppedBeforeFirstFrame);
@@ -414,41 +505,22 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         if capture_failed(&capture) {
             return Err(CaptureError::Capture(capture.take_error()));
         }
+        let (seq, size) = {
+            let latest = shared.lock();
+            (latest.seq, (latest.width, latest.height))
+        };
         if window_iconic(opts.hwnd) {
             if !waiting_printed {
                 waiting_printed = true;
                 print_waiting_for_restore(keep_alive.is_some());
             }
-            let latest = shared.lock();
-            if latest.seq > first_seq {
-                first_seq = latest.seq;
-                if !iconic_sizes.contains(&(latest.width, latest.height)) {
-                    iconic_sizes.push((latest.width, latest.height));
-                }
+            gate.iconic(seq, size);
+        } else {
+            match gate.visible(Instant::now(), seq, size) {
+                Gate::Size(s) => break s,
+                Gate::TimedOut => return Err(CaptureError::NoFrames),
+                Gate::Wait => {}
             }
-            drop(latest);
-            restored_at = None;
-            thread::sleep(Duration::from_millis(20));
-            continue;
-        }
-        if waiting_printed && restored_at.is_none() {
-            restored_at = Some(Instant::now());
-            deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
-        }
-        let in_grace = restored_at.is_some_and(|t| t.elapsed() < ICONIC_FRAME_GRACE);
-        {
-            let latest = shared.lock();
-            if latest.seq > first_seq {
-                first_seq = latest.seq;
-                let size = (latest.width, latest.height);
-                let stale = in_grace && iconic_sizes.contains(&size);
-                if size.0 >= 2 && size.1 >= 2 && !stale {
-                    break size;
-                }
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(CaptureError::NoFrames);
         }
         thread::sleep(Duration::from_millis(20));
     };
@@ -591,6 +663,107 @@ mod tests {
     use super::*;
 
     const S: Duration = Duration::from_secs(1);
+
+    const MS: Duration = Duration::from_millis(1);
+    const REAL: (u32, u32) = (800, 600);
+    const TINY: (u32, u32) = (160, 28);
+
+    #[test]
+    fn gate_takes_the_first_real_frame() {
+        let t = Instant::now();
+        let mut g = SizeGate::new(t);
+        assert_eq!(g.visible(t, 0, (0, 0)), Gate::Wait, "no frame yet");
+        assert_eq!(g.visible(t, 1, (1, 600)), Gate::Wait, "smaller than 2x2");
+        assert_eq!(g.visible(t + MS, 2, REAL), Gate::Size(REAL));
+    }
+
+    #[test]
+    fn gate_times_out_without_a_real_frame() {
+        let t = Instant::now();
+        let mut g = SizeGate::new(t);
+        assert_eq!(
+            g.visible(t + FIRST_FRAME_TIMEOUT - MS, 1, (1, 1)),
+            Gate::Wait
+        );
+        assert_eq!(
+            g.visible(t + FIRST_FRAME_TIMEOUT, 1, (1, 1)),
+            Gate::TimedOut
+        );
+    }
+
+    #[test]
+    fn gate_has_no_deadline_while_iconic_and_restarts_it_on_restore() {
+        let t = Instant::now();
+        let mut g = SizeGate::new(t);
+        g.iconic(1, (1, 1));
+        let back = t + 60 * S;
+        assert_eq!(g.visible(back, 1, (1, 1)), Gate::Wait);
+        assert_eq!(
+            g.visible(back + FIRST_FRAME_TIMEOUT - MS, 1, (1, 1)),
+            Gate::Wait
+        );
+        assert_eq!(
+            g.visible(back + FIRST_FRAME_TIMEOUT, 1, (1, 1)),
+            Gate::TimedOut
+        );
+    }
+
+    #[test]
+    fn gate_skips_a_late_iconic_size_and_takes_the_new_one() {
+        let t = Instant::now();
+        let mut g = SizeGate::new(t);
+        g.iconic(1, TINY);
+        assert_eq!(
+            g.visible(t, 2, TINY),
+            Gate::Wait,
+            "late frame of the minimized window"
+        );
+        assert_eq!(g.visible(t + 100 * MS, 3, REAL), Gate::Size(REAL));
+    }
+
+    #[test]
+    fn gate_takes_a_frame_of_a_new_size_at_once_after_restore() {
+        let t = Instant::now();
+        let mut g = SizeGate::new(t);
+        g.iconic(1, TINY);
+        assert_eq!(g.visible(t, 2, REAL), Gate::Size(REAL));
+    }
+
+    #[test]
+    fn gate_accepts_the_iconic_size_after_the_grace_for_a_static_window() {
+        // The frame while minimized already had the real size; the restored window is static,
+        // so no new frame arrives. After the grace the latest frame is the real one.
+        let t = Instant::now();
+        let mut g = SizeGate::new(t);
+        g.iconic(1, REAL);
+        assert_eq!(g.visible(t, 1, REAL), Gate::Wait);
+        assert_eq!(g.visible(t + ICONIC_FRAME_GRACE - MS, 1, REAL), Gate::Wait);
+        assert_eq!(g.visible(t + ICONIC_FRAME_GRACE, 1, REAL), Gate::Size(REAL));
+    }
+
+    #[test]
+    fn gate_accepts_a_skipped_same_size_frame_after_the_grace() {
+        // One frame after restore with the size seen while minimized, then nothing.
+        let t = Instant::now();
+        let mut g = SizeGate::new(t);
+        g.iconic(1, REAL);
+        assert_eq!(g.visible(t, 1, REAL), Gate::Wait);
+        assert_eq!(
+            g.visible(t + 200 * MS, 2, REAL),
+            Gate::Wait,
+            "in grace: maybe stale"
+        );
+        assert_eq!(g.visible(t + ICONIC_FRAME_GRACE, 2, REAL), Gate::Size(REAL));
+    }
+
+    #[test]
+    fn gate_does_not_take_a_tiny_latest_frame_after_the_grace() {
+        let t = Instant::now();
+        let mut g = SizeGate::new(t);
+        g.iconic(1, (1, 1));
+        assert_eq!(g.visible(t, 1, (1, 1)), Gate::Wait);
+        assert_eq!(g.visible(t + ICONIC_FRAME_GRACE, 1, (1, 1)), Gate::Wait);
+    }
 
     #[test]
     fn stop_reason_priority_and_duration() {

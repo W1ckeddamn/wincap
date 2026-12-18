@@ -31,8 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetWindowLongPtrW, IsIconic, IsWindow, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -82,6 +82,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 static REGISTER: Once = Once::new();
 
+/// dxgi-тестам нужно, чтобы на экране не было других окон тестов поверх: по одному за раз.
+static DXGI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn dxgi_lock() -> std::sync::MutexGuard<'static, ()> {
+    DXGI_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 struct TestWindow {
     hwnd: isize,
     title: String,
@@ -98,7 +105,17 @@ impl TestWindow {
         Self::create(name, WS_POPUP)
     }
 
+    /// Окно поверх остальных. Все окна тестов лежат в одном месте экрана, а dxgi снимает то, что
+    /// реально видно на мониторе, так что без этого в кадр попадало окно соседнего теста.
+    fn new_topmost(name: &str) -> TestWindow {
+        Self::create_ex(name, WS_OVERLAPPEDWINDOW, WS_EX_TOPMOST)
+    }
+
     fn create(name: &str, style: WINDOW_STYLE) -> TestWindow {
+        Self::create_ex(name, style, WINDOW_EX_STYLE(0))
+    }
+
+    fn create_ex(name: &str, style: WINDOW_STYLE, extra_ex: WINDOW_EX_STYLE) -> TestWindow {
         REGISTER.call_once(|| {
             // SAFETY: registers a class whose wndproc lives for the whole process.
             unsafe {
@@ -118,7 +135,7 @@ impl TestWindow {
             // SAFETY: the window is created, pumped and destroyed on this thread.
             unsafe {
                 let hwnd = CreateWindowExW(
-                    WS_EX_NOACTIVATE,
+                    WS_EX_NOACTIVATE | extra_ex,
                     w!("wincap_e2e_window"),
                     &HSTRING::from(t),
                     style,
@@ -1657,7 +1674,8 @@ fn gdi_mode_survives_the_window_closing() {
 #[test]
 fn dxgi_mode_records_the_visible_window_at_the_wgc_size() {
     let t = tools_or_skip!();
-    let win = TestWindow::new("dxgirec");
+    let _dxgi = dxgi_lock();
+    let win = TestWindow::new_topmost("dxgirec");
     let ref_file = out_path("dxgi-ref");
     let (ok, _, _) = spawn_record(&win.title, &ref_file, "1").finish(Duration::from_secs(20));
     assert!(ok);
@@ -1684,7 +1702,8 @@ fn dxgi_mode_records_the_visible_window_at_the_wgc_size() {
 #[test]
 fn dxgi_mode_survives_the_window_closing() {
     let t = tools_or_skip!();
-    let win = TestWindow::new("dxgiclose");
+    let _dxgi = dxgi_lock();
+    let win = TestWindow::new_topmost("dxgiclose");
     let file = out_path("dxgiclose");
     let mut rec = spawn_record_with(&win.title, &file, "30", "dxgi");
     rec.wait_started();
@@ -1842,4 +1861,33 @@ fn scale_halves_the_video_size() {
         "{stdout}"
     );
     assert!(h.frames >= 20, "frames: {}", h.frames);
+}
+
+#[test]
+fn wait_records_a_window_that_appears_after_the_start() {
+    let t = tools_or_skip!();
+    let file = out_path("waitlate");
+    let title = format!("waitlate{}", std::process::id());
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+    cmd.args(["record", &title, "--wait", "10", "-d", "2", "-o"])
+        .arg(&*file);
+    let rec = spawn(cmd);
+    thread::sleep(Duration::from_millis(1500));
+    let _win = TestWindow::new(&title);
+    let (ok, stdout, stderr) = rec.finish(Duration::from_secs(30));
+    assert!(ok, "{stdout}\n{stderr}");
+    assert!(stdout.contains("пока нет, жду"), "{stdout}");
+    assert!(probe(&t, &file).frames >= 30);
+}
+
+#[test]
+fn wait_gives_up_with_the_usual_error_when_the_window_never_comes() {
+    let _t = tools_or_skip!();
+    let file = out_path("waitnever");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+    cmd.args(["record", "окно-которого-нет-xyz", "--wait", "1", "-o"])
+        .arg(&*file);
+    let (code, _out, err) = spawn(cmd).finish_code(Duration::from_secs(20));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("не найдено"), "{err}");
 }

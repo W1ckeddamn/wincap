@@ -13,10 +13,12 @@ use wincap::capture_audio::check_audio_container;
 use wincap::doctor;
 use wincap::encode::{DEFAULT_CODEC, DEFAULT_CRF, DEFAULT_FPS, find_ffmpeg};
 use wincap::mux::temp_paths;
-use wincap::target::resolve_target;
+use wincap::target::resolve_waiting;
 use wincap::windows::{WindowInfo, filter_windows, list_windows};
 
 /// Верхняя граница `--fps`.
+/// Как часто с `--wait` перечитывается список окон.
+const WAIT_POLL: Duration = Duration::from_millis(500);
 const MAX_FPS: u32 = 240;
 /// Верхняя граница `--crf`.
 const MAX_CRF: u32 = 51;
@@ -86,6 +88,9 @@ enum Cmd {
         /// кодирование легче; 1 — без изменений
         #[arg(long, default_value_t = 1.0, value_parser = parse_scale)]
         scale: f64,
+        /// Если окна ещё нет, ждать его появления до этого числа секунд (по умолчанию не ждать)
+        #[arg(long, value_name = "СЕКУНДЫ", value_parser = parse_duration)]
+        wait: Option<Duration>,
     },
     /// Проверить окружение без записи: ffmpeg, захват окон, рамку, кодек и звук
     Doctor {
@@ -188,6 +193,7 @@ fn main() -> ExitCode {
             preset,
             no_fragment,
             scale,
+            wait,
         } => run_record(RecordArgs {
             window,
             output: output.unwrap_or_else(default_output),
@@ -203,6 +209,7 @@ fn main() -> ExitCode {
             preset,
             fragment: !no_fragment,
             scale,
+            wait,
         }),
         Cmd::Doctor { codec } => run_doctor(&codec),
     }
@@ -299,6 +306,7 @@ struct RecordArgs {
     preset: Option<String>,
     fragment: bool,
     scale: f64,
+    wait: Option<Duration>,
 }
 
 /// Код выхода: 0, если записан хотя бы один кадр (в том числе когда окно закрылось посреди
@@ -317,8 +325,20 @@ fn run_record(a: RecordArgs) -> ExitCode {
         eprintln!("Ошибка: {e}.");
         return ExitCode::from(1);
     }
-    let all = list_windows();
-    let target = match resolve_target(&all, &a.window) {
+    let target = match resolve_waiting(
+        &a.window,
+        a.wait,
+        WAIT_POLL,
+        list_windows,
+        std::thread::sleep,
+        || {
+            println!(
+                "Окна «{}» пока нет, жду до {:.0} с…",
+                a.window,
+                a.wait.map_or(0.0, |w| w.as_secs_f64())
+            )
+        },
+    ) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("Ошибка: {e}. Список окон: wincap list");

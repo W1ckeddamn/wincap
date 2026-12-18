@@ -1,4 +1,5 @@
-use wincap::target::{TargetError, resolve_target};
+use std::time::Duration;
+use wincap::target::{TargetError, resolve_target, resolve_waiting};
 use wincap::windows::WindowInfo;
 
 fn win(hwnd: isize, pid: u32, process: &str, title: &str, width: u32, height: u32) -> WindowInfo {
@@ -124,4 +125,86 @@ fn empty_spec_is_not_found() {
         resolve_target(&all, ""),
         Err(TargetError::NotFound(String::new()))
     );
+}
+
+const POLL: Duration = Duration::from_millis(500);
+
+#[test]
+fn waiting_finds_a_window_that_appears_later() {
+    let mut calls = 0;
+    let mut slept = Duration::ZERO;
+    let mut announced = 0;
+    let found = resolve_waiting(
+        "игра",
+        Some(Duration::from_secs(10)),
+        POLL,
+        || {
+            calls += 1;
+            if calls < 4 {
+                vec![]
+            } else {
+                vec![win(5, 1, "g.exe", "Моя игра", 800, 600)]
+            }
+        },
+        |d| slept += d,
+        || announced += 1,
+    )
+    .unwrap();
+    assert_eq!(found.hwnd, 5);
+    assert_eq!(calls, 4);
+    assert_eq!(slept, POLL * 3);
+    assert_eq!(announced, 1, "the waiting notice is printed once");
+}
+
+#[test]
+fn waiting_gives_up_after_the_limit_without_overshooting_it() {
+    let mut slept = Duration::ZERO;
+    let err = resolve_waiting(
+        "нет",
+        Some(Duration::from_millis(1200)),
+        POLL,
+        Vec::new,
+        |d| slept += d,
+        || {},
+    )
+    .unwrap_err();
+    assert_eq!(err, TargetError::NotFound("нет".into()));
+    assert_eq!(slept, Duration::from_millis(1200));
+}
+
+#[test]
+fn without_wait_there_is_exactly_one_attempt_and_no_notice() {
+    let mut calls = 0;
+    let mut announced = 0;
+    let r = resolve_waiting(
+        "x",
+        None,
+        POLL,
+        || {
+            calls += 1;
+            vec![]
+        },
+        |_| panic!("must not sleep"),
+        || announced += 1,
+    );
+    assert!(r.is_err());
+    assert_eq!((calls, announced), (1, 0));
+}
+
+#[test]
+fn an_empty_name_is_not_worth_waiting_for() {
+    let mut calls = 0;
+    let r = resolve_waiting(
+        "  ",
+        Some(Duration::from_secs(60)),
+        POLL,
+        || {
+            calls += 1;
+            vec![]
+        },
+        |_| panic!("must not sleep"),
+        || {},
+    );
+    assert!(r.is_err());
+    assert_eq!(calls, 1);
 }

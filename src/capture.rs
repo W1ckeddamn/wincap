@@ -298,8 +298,15 @@ impl SizeGate {
         }
     }
 
-    /// Окно не свёрнуто; последний кадр захвата — `seq` размера `size`.
-    fn visible(&mut self, now: Instant, seq: u64, size: (u32, u32)) -> Gate {
+    /// Окно не свёрнуто; последний кадр захвата — `seq` размера `size`; `window` — размер окна
+    /// сейчас (`None`, если узнать не удалось).
+    fn visible(
+        &mut self,
+        now: Instant,
+        seq: u64,
+        size: (u32, u32),
+        window: Option<(u32, u32)>,
+    ) -> Gate {
         if self.was_iconic && self.restored_at.is_none() {
             self.restored_at = Some(now);
             self.deadline = now + FIRST_FRAME_TIMEOUT;
@@ -311,12 +318,22 @@ impl SizeGate {
             self.seen_seq = seq;
             self.latest = size;
             let stale = in_grace && self.iconic_sizes.contains(&size);
-            if big_enough(size) && !stale {
+            // Окно было свёрнуто: кадр годится, только если он размером с окно сейчас (первый
+            // кадр после возврата может оказаться запоздавшим кадром свёрнутого окна, даже если
+            // пока окно было свёрнуто, кадров не приходило).
+            let fits_window = !self.was_iconic || window.is_none_or(|w| w == size);
+            if big_enough(size) && !stale && fits_window {
                 return Gate::Size(size);
             }
         }
-        // Срок недоверия прошёл, а нового размера нет: последний кадр и есть настоящий.
-        if self.restored_at.is_some() && !in_grace && big_enough(self.latest) {
+        // Срок недоверия прошёл, а нового размера нет: последний кадр и есть настоящий, если
+        // он совпадает с размером окна сейчас. Иначе это запоздавший кадр свёрнутого окна (окно
+        // возвращается медленно), и ждём настоящего.
+        if self.restored_at.is_some()
+            && !in_grace
+            && big_enough(self.latest)
+            && window == Some(self.latest)
+        {
             return Gate::Size(self.latest);
         }
         if now >= self.deadline {
@@ -360,15 +377,20 @@ fn start_keep_alive(hwnd: isize) -> Option<KeepAlive> {
     }
 }
 
+/// Подсказка в предупреждении о чёрных кадрах: другой режим захвата, который может помочь.
+fn black_hint(backend: CaptureBackend) -> &'static str {
+    match backend {
+        CaptureBackend::Wgc | CaptureBackend::Dxgi => "--capture gdi",
+        CaptureBackend::Gdi => "--capture wgc или --capture dxgi",
+    }
+}
+
 /// Запускает источник кадров выбранного режима.
 fn start_source(opts: &RecordOptions, shared: &Arc<Shared>) -> Result<Box<dyn Source>, String> {
     match opts.backend {
         CaptureBackend::Wgc => crate::backend_wgc::start(opts.hwnd, opts.border, shared),
         CaptureBackend::Gdi => crate::backend_gdi::start(opts.hwnd, opts.fps, shared),
-        CaptureBackend::Dxgi => Err(format!(
-            "режим захвата {} ещё не реализован",
-            opts.backend.name()
-        )),
+        CaptureBackend::Dxgi => crate::backend_dxgi::start(opts.hwnd, opts.fps, shared),
     }
 }
 
@@ -441,7 +463,12 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
             }
             gate.iconic(seq, size);
         } else {
-            match gate.visible(Instant::now(), seq, size) {
+            match gate.visible(
+                Instant::now(),
+                seq,
+                size,
+                crate::windows::visible_size(opts.hwnd),
+            ) {
                 Gate::Size(s) => break s,
                 Gate::TimedOut => return Err(CaptureError::NoFrames),
                 Gate::Wait => {}
@@ -538,7 +565,8 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
                     eprintln!(
                         "Предупреждение: окно отдаёт полностью чёрные кадры. Обычно это защита \
                          от захвата (DRM) или эксклюзивный полноэкранный режим; попробуйте \
-                         режим «окно без рамки» или --capture gdi."
+                         режим «окно без рамки» или {}.",
+                        black_hint(opts.backend)
                     );
                 }
             }
@@ -616,9 +644,17 @@ mod tests {
     fn gate_takes_the_first_real_frame() {
         let t = Instant::now();
         let mut g = SizeGate::new(t);
-        assert_eq!(g.visible(t, 0, (0, 0)), Gate::Wait, "no frame yet");
-        assert_eq!(g.visible(t, 1, (1, 600)), Gate::Wait, "smaller than 2x2");
-        assert_eq!(g.visible(t + MS, 2, REAL), Gate::Size(REAL));
+        assert_eq!(
+            g.visible(t, 0, (0, 0), Some((0, 0))),
+            Gate::Wait,
+            "no frame yet"
+        );
+        assert_eq!(
+            g.visible(t, 1, (1, 600), Some((1, 600))),
+            Gate::Wait,
+            "smaller than 2x2"
+        );
+        assert_eq!(g.visible(t + MS, 2, REAL, Some(REAL)), Gate::Size(REAL));
     }
 
     #[test]
@@ -626,11 +662,11 @@ mod tests {
         let t = Instant::now();
         let mut g = SizeGate::new(t);
         assert_eq!(
-            g.visible(t + FIRST_FRAME_TIMEOUT - MS, 1, (1, 1)),
+            g.visible(t + FIRST_FRAME_TIMEOUT - MS, 1, (1, 1), Some((1, 1))),
             Gate::Wait
         );
         assert_eq!(
-            g.visible(t + FIRST_FRAME_TIMEOUT, 1, (1, 1)),
+            g.visible(t + FIRST_FRAME_TIMEOUT, 1, (1, 1), Some((1, 1))),
             Gate::TimedOut
         );
     }
@@ -641,13 +677,13 @@ mod tests {
         let mut g = SizeGate::new(t);
         g.iconic(1, (1, 1));
         let back = t + 60 * S;
-        assert_eq!(g.visible(back, 1, (1, 1)), Gate::Wait);
+        assert_eq!(g.visible(back, 1, (1, 1), Some((1, 1))), Gate::Wait);
         assert_eq!(
-            g.visible(back + FIRST_FRAME_TIMEOUT - MS, 1, (1, 1)),
+            g.visible(back + FIRST_FRAME_TIMEOUT - MS, 1, (1, 1), Some((1, 1))),
             Gate::Wait
         );
         assert_eq!(
-            g.visible(back + FIRST_FRAME_TIMEOUT, 1, (1, 1)),
+            g.visible(back + FIRST_FRAME_TIMEOUT, 1, (1, 1), Some((1, 1))),
             Gate::TimedOut
         );
     }
@@ -658,11 +694,14 @@ mod tests {
         let mut g = SizeGate::new(t);
         g.iconic(1, TINY);
         assert_eq!(
-            g.visible(t, 2, TINY),
+            g.visible(t, 2, TINY, Some(TINY)),
             Gate::Wait,
             "late frame of the minimized window"
         );
-        assert_eq!(g.visible(t + 100 * MS, 3, REAL), Gate::Size(REAL));
+        assert_eq!(
+            g.visible(t + 100 * MS, 3, REAL, Some(REAL)),
+            Gate::Size(REAL)
+        );
     }
 
     #[test]
@@ -670,7 +709,7 @@ mod tests {
         let t = Instant::now();
         let mut g = SizeGate::new(t);
         g.iconic(1, TINY);
-        assert_eq!(g.visible(t, 2, REAL), Gate::Size(REAL));
+        assert_eq!(g.visible(t, 2, REAL, Some(REAL)), Gate::Size(REAL));
     }
 
     #[test]
@@ -680,9 +719,15 @@ mod tests {
         let t = Instant::now();
         let mut g = SizeGate::new(t);
         g.iconic(1, REAL);
-        assert_eq!(g.visible(t, 1, REAL), Gate::Wait);
-        assert_eq!(g.visible(t + ICONIC_FRAME_GRACE - MS, 1, REAL), Gate::Wait);
-        assert_eq!(g.visible(t + ICONIC_FRAME_GRACE, 1, REAL), Gate::Size(REAL));
+        assert_eq!(g.visible(t, 1, REAL, Some(REAL)), Gate::Wait);
+        assert_eq!(
+            g.visible(t + ICONIC_FRAME_GRACE - MS, 1, REAL, Some(REAL)),
+            Gate::Wait
+        );
+        assert_eq!(
+            g.visible(t + ICONIC_FRAME_GRACE, 1, REAL, Some(REAL)),
+            Gate::Size(REAL)
+        );
     }
 
     #[test]
@@ -691,13 +736,48 @@ mod tests {
         let t = Instant::now();
         let mut g = SizeGate::new(t);
         g.iconic(1, REAL);
-        assert_eq!(g.visible(t, 1, REAL), Gate::Wait);
+        assert_eq!(g.visible(t, 1, REAL, Some(REAL)), Gate::Wait);
         assert_eq!(
-            g.visible(t + 200 * MS, 2, REAL),
+            g.visible(t + 200 * MS, 2, REAL, Some(REAL)),
             Gate::Wait,
             "in grace: maybe stale"
         );
-        assert_eq!(g.visible(t + ICONIC_FRAME_GRACE, 2, REAL), Gate::Size(REAL));
+        assert_eq!(
+            g.visible(t + ICONIC_FRAME_GRACE, 2, REAL, Some(REAL)),
+            Gate::Size(REAL)
+        );
+    }
+
+    #[test]
+    fn gate_does_not_take_a_stale_iconic_frame_when_the_window_size_differs() {
+        // The window comes back slowly: after the grace the latest frame is still the tiny
+        // minimized one, but the window is already REAL. Wait for a real frame instead.
+        let t = Instant::now();
+        let mut g = SizeGate::new(t);
+        g.iconic(1, TINY);
+        assert_eq!(g.visible(t, 1, TINY, Some(REAL)), Gate::Wait);
+        assert_eq!(
+            g.visible(t + ICONIC_FRAME_GRACE, 1, TINY, Some(REAL)),
+            Gate::Wait
+        );
+        assert_eq!(
+            g.visible(t + 2 * ICONIC_FRAME_GRACE, 2, REAL, Some(REAL)),
+            Gate::Size(REAL)
+        );
+    }
+
+    #[test]
+    fn gate_after_restore_skips_a_first_frame_that_is_not_the_window_size() {
+        // No frame arrived while minimized, so the late tiny frame was never recorded as an
+        // iconic size; it still must not set the video size when the window is already REAL.
+        let t = Instant::now();
+        let mut g = SizeGate::new(t);
+        g.iconic(0, (0, 0));
+        assert_eq!(g.visible(t, 1, TINY, Some(REAL)), Gate::Wait);
+        assert_eq!(
+            g.visible(t + 100 * MS, 2, REAL, Some(REAL)),
+            Gate::Size(REAL)
+        );
     }
 
     #[test]
@@ -705,8 +785,11 @@ mod tests {
         let t = Instant::now();
         let mut g = SizeGate::new(t);
         g.iconic(1, (1, 1));
-        assert_eq!(g.visible(t, 1, (1, 1)), Gate::Wait);
-        assert_eq!(g.visible(t + ICONIC_FRAME_GRACE, 1, (1, 1)), Gate::Wait);
+        assert_eq!(g.visible(t, 1, (1, 1), Some((1, 1))), Gate::Wait);
+        assert_eq!(
+            g.visible(t + ICONIC_FRAME_GRACE, 1, (1, 1), Some((1, 1))),
+            Gate::Wait
+        );
     }
 
     #[test]
@@ -736,6 +819,14 @@ mod tests {
             sr(true, true, true, true, 3 * S, Some(2 * S)),
             Some(StopReason::WindowClosed)
         );
+    }
+
+    #[test]
+    fn black_hint_never_suggests_the_mode_in_use() {
+        assert!(black_hint(CaptureBackend::Wgc).contains("gdi"));
+        assert!(black_hint(CaptureBackend::Dxgi).contains("gdi"));
+        let gdi = black_hint(CaptureBackend::Gdi);
+        assert!(gdi.contains("wgc") && gdi.contains("dxgi") && !gdi.contains("--capture gdi"));
     }
 
     #[test]

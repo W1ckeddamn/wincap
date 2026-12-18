@@ -128,6 +128,15 @@ fn describe(hwnd: HWND, procs: &HashMap<u32, String>) -> Option<WindowInfo> {
     }
 }
 
+/// Видимый размер обычного (не свёрнутого) окна в физических пикселях: то, что сейчас пишет WGC.
+/// `None` для пустого или недоступного окна.
+pub(crate) fn visible_size(raw: isize) -> Option<(u32, u32)> {
+    // SAFETY: handle только читается; устаревший handle даёт пустой прямоугольник.
+    let r = unsafe { window_size_rect(HWND(raw as *mut _), false) };
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    (w > 0 && h > 0).then_some((w as u32, h as u32))
+}
+
 /// Прямоугольник для размера окна. Свёрнутое: положение в развёрнутом виде (`rcNormalPosition`,
 /// с невидимыми рамками изменения размера, поэтому на несколько пикселей больше кадра), а если
 /// окно вернётся развёрнутым на весь экран (`WPF_RESTORETOMAXIMIZED`), — рабочая область его

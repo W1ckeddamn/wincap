@@ -275,7 +275,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wincap-audio-unit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let wav = dir.join("slow.wav");
-        let read = Duration::from_millis(400);
+        let read = Duration::from_millis(1500);
         let mut rec = AudioRecorder::start_with(move || Ok(Slow(read)), &wav).unwrap();
         rec.join_timeout = Duration::from_millis(50);
         let t = Instant::now();

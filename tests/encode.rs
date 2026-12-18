@@ -75,11 +75,18 @@ fn find_ffmpeg_honors_env_var() {
     let missing = dir.join("wincap_no_such_ffmpeg.exe");
     let path_with_fake = std::env::join_paths([&dir]).unwrap();
     let r = find_ffmpeg_in(
-        Some(missing.into_os_string()),
+        Some(missing.clone().into_os_string()),
         Some(&dir),
         Some(path_with_fake),
     );
-    assert!(matches!(r, Err(EncodeError::FfmpegNotFound)));
+    match r {
+        Err(e @ EncodeError::FfmpegEnvMissing(_)) => {
+            let text = e.to_string();
+            assert!(text.contains("WINCAP_FFMPEG"), "{text}");
+            assert!(text.contains("wincap_no_such_ffmpeg.exe"), "{text}");
+        }
+        other => panic!("expected FfmpegEnvMissing, got {other:?}"),
+    }
 
     // Без переменной ищется рядом с exe.
     let exe_dir = dir.join("wincap_exe_dir_test");
@@ -114,9 +121,47 @@ fn drop_without_finish_finalizes_file() {
             enc.write_frame(&vec![i * 30; 64 * 64 * 4]).expect("write");
         }
     }
-    let len = std::fs::metadata(&o.output).expect("file").len();
-    assert!(len > 0);
+    // ftyp is written at once, `moov` only when ffmpeg finalises the MP4 on EOF.
+    let bytes = std::fs::read(&o.output).expect("file");
     let _ = std::fs::remove_file(&o.output);
+    assert!(has_atom(&bytes, b"ftyp"), "no ftyp");
+    assert!(has_atom(&bytes, b"moov"), "no moov: the MP4 was not finalised");
+}
+
+/// Top-level MP4 box of type `kind` (walks the box headers: size + type).
+fn has_atom(bytes: &[u8], kind: &[u8; 4]) -> bool {
+    let mut pos = 0usize;
+    while pos + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        if &bytes[pos + 4..pos + 8] == kind {
+            return true;
+        }
+        let size = match size {
+            0 => return false,
+            1 if pos + 16 <= bytes.len() => {
+                u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap()) as usize
+            }
+            n => n,
+        };
+        if size < 8 {
+            return false;
+        }
+        pos += size;
+    }
+    false
+}
+
+#[test]
+fn spawn_failure_has_its_own_message() {
+    let missing = std::env::temp_dir().join("wincap_no_such_dir").join("ffmpeg.exe");
+    let err = match Encoder::start(&missing, &opts(64, 64)) {
+        Err(e) => e,
+        Ok(_) => panic!("spawn of a missing exe must fail"),
+    };
+    assert!(matches!(err, EncodeError::Spawn { .. }), "{err:?}");
+    let text = err.to_string();
+    assert!(text.contains("не удалось запустить ffmpeg"), "{text}");
+    assert!(!text.contains("передачи кадров"), "{text}");
 }
 
 #[test]

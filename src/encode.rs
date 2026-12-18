@@ -1,9 +1,10 @@
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -20,7 +21,12 @@ pub struct EncodeOptions {
 
 #[derive(Debug)]
 pub enum EncodeError {
+    /// ffmpeg не найден ни рядом с exe, ни в `PATH` (переменная `WINCAP_FFMPEG` не задана).
     FfmpegNotFound,
+    /// `WINCAP_FFMPEG` задана, но по этому пути нет файла.
+    FfmpegEnvMissing(PathBuf),
+    /// ffmpeg найден, но не запустился.
+    Spawn { ffmpeg: PathBuf, err: io::Error },
     BadFrameSize { expected: usize, got: usize },
     Pipe(io::Error),
     FfmpegFailed(i32),
@@ -33,6 +39,14 @@ impl fmt::Display for EncodeError {
                 f,
                 "ffmpeg не найден: укажите путь в переменной WINCAP_FFMPEG, положите ffmpeg.exe рядом с wincap.exe или добавьте его в PATH"
             ),
+            EncodeError::FfmpegEnvMissing(path) => write!(
+                f,
+                "ffmpeg не найден: переменная WINCAP_FFMPEG указывает на «{}», но такого файла нет",
+                path.display()
+            ),
+            EncodeError::Spawn { ffmpeg, err } => {
+                write!(f, "не удалось запустить ffmpeg «{}»: {err}", ffmpeg.display())
+            }
             EncodeError::BadFrameSize { expected, got } => write!(
                 f,
                 "неверный размер кадра: ожидалось {expected} байт, получено {got}"
@@ -71,7 +85,7 @@ pub fn find_ffmpeg_in(
         return if p.is_file() {
             Ok(p)
         } else {
-            Err(EncodeError::FfmpegNotFound)
+            Err(EncodeError::FfmpegEnvMissing(p))
         };
     }
     if let Some(dir) = exe_dir {
@@ -95,8 +109,13 @@ fn even_down(v: u32) -> u32 {
     (v & !1).max(2)
 }
 
+/// Размер видео в файле: вход обрезается до чётных ширины и высоты (`yuv420p`), не меньше 2.
+pub fn output_size(width: u32, height: u32) -> (u32, u32) {
+    (even_down(width), even_down(height))
+}
+
 pub fn build_args(o: &EncodeOptions) -> Vec<String> {
-    let (ew, eh) = (even_down(o.width), even_down(o.height));
+    let (ew, eh) = output_size(o.width, o.height);
     vec![
         "-loglevel".to_string(),
         "error".into(),
@@ -126,7 +145,26 @@ pub fn build_args(o: &EncodeOptions) -> Vec<String> {
 pub struct Encoder {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+    /// Поток, который пересылает stderr ffmpeg в stderr wincap.
+    stderr: Option<JoinHandle<()>>,
     frame_len: usize,
+}
+
+/// Пересылает сообщения ffmpeg (`-loglevel error`, то есть только ошибки) в наш stderr с
+/// префиксом. Отдельный поток читает трубу до конца, поэтому ffmpeg не может заблокироваться
+/// на записи в stderr. Труба, а не наследование: ffmpeg запущен без консоли (`CREATE_NO_WINDOW`).
+fn forward_stderr(pipe: ChildStderr) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("wincap-ffmpeg-stderr".into())
+        .spawn(move || {
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                let line = line.trim_end();
+                if !line.is_empty() {
+                    let _ = writeln!(io::stderr(), "ffmpeg: {line}");
+                }
+            }
+        })
+        .ok()
 }
 
 impl Encoder {
@@ -135,16 +173,36 @@ impl Encoder {
             .args(build_args(o))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(EncodeError::Pipe)?;
+            .map_err(|err| EncodeError::Spawn {
+                ffmpeg: ffmpeg.to_path_buf(),
+                err,
+            })?;
         let stdin = child.stdin.take();
+        let stderr = child.stderr.take().and_then(forward_stderr);
         Ok(Encoder {
             child: Some(child),
             stdin,
+            stderr,
             frame_len: o.width as usize * o.height as usize * 4,
         })
+    }
+
+    /// Дождаться (не дольше 2 с), пока все сообщения ffmpeg напечатаны: после выхода ffmpeg
+    /// труба закрывается. Если трубу держит кто-то ещё (дочерний процесс ffmpeg), поток
+    /// просто остаётся работать в фоне.
+    fn join_stderr(&mut self) {
+        if let Some(t) = self.stderr.take() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !t.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
+        }
     }
 
     pub fn write_frame(&mut self, bgra: &[u8]) -> Result<(), EncodeError> {
@@ -166,6 +224,7 @@ impl Encoder {
             return Ok(());
         };
         let status = child.wait().map_err(EncodeError::Pipe)?;
+        self.join_stderr();
         if status.success() {
             Ok(())
         } else {
@@ -184,16 +243,17 @@ impl Drop for Encoder {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => break,
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return;
+                    break;
                 }
             }
         }
+        self.join_stderr();
     }
 }

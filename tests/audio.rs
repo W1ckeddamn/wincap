@@ -92,17 +92,26 @@ fn read_back(path: &Path) -> Vec<f32> {
     r.into_samples::<f32>().map(|s| s.unwrap()).collect()
 }
 
-fn expected(parts: &[(f32, usize)]) -> Vec<f32> {
-    parts
-        .iter()
-        .flat_map(|&(v, n)| std::iter::repeat_n(v, n))
+/// A block of `n` interleaved stereo samples that differ inside the block: left and right
+/// move in opposite directions from `base`, so a channel swap or a reorder changes the data.
+fn ramp(base: f32, n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            let step = (i / 2 + 1) as f32 / 1000.0;
+            if i % 2 == 0 { base + step } else { base - step }
+        })
         .collect()
+}
+
+fn concat(bs: &[Vec<f32>]) -> Vec<f32> {
+    bs.concat()
 }
 
 #[test]
 fn writes_wav_with_all_samples() {
     let t = Tmp::new("all.wav");
-    let (make, taken, n) = fake(blocks(vec![vec![0.1; 4], vec![0.2; 6], vec![0.3; 2]]));
+    let data = vec![ramp(0.1, 4), ramp(0.2, 6), ramp(0.3, 2)];
+    let (make, taken, n) = fake(blocks(data.clone()));
     let rec = AudioRecorder::start_with(make, t.path()).unwrap();
     wait_taken(&taken, n);
     let s = rec.stop().unwrap();
@@ -116,10 +125,7 @@ fn writes_wav_with_all_samples() {
     assert_eq!(spec.bits_per_sample, 32);
     assert_eq!(spec.sample_format, hound::SampleFormat::Float);
     drop(r);
-    assert_eq!(
-        read_back(t.path()),
-        expected(&[(0.1, 4), (0.2, 6), (0.3, 2)])
-    );
+    assert_eq!(read_back(t.path()), concat(&data));
 }
 
 #[test]
@@ -174,11 +180,12 @@ fn start_failure_is_reported() {
 #[test]
 fn drop_without_stop_closes_wav() {
     let t = Tmp::new("drop.wav");
-    let (make, taken, n) = fake(blocks(vec![vec![0.1; 4], vec![0.2; 4]]));
+    let data = vec![ramp(0.1, 4), ramp(0.2, 4)];
+    let (make, taken, n) = fake(blocks(data.clone()));
     let rec = AudioRecorder::start_with(make, t.path()).unwrap();
     wait_taken(&taken, n);
     drop(rec);
-    assert_eq!(read_back(t.path()), expected(&[(0.1, 4), (0.2, 4)]));
+    assert_eq!(read_back(t.path()), concat(&data));
 }
 
 #[test]
@@ -194,7 +201,7 @@ fn read_error_keeps_wav_valid() {
                 Err("сбой".into())
             } else {
                 self.sent = true;
-                Ok(vec![0.1; 4])
+                Ok(ramp(0.1, 4))
             }
         }
     }
@@ -215,7 +222,7 @@ fn read_error_keeps_wav_valid() {
     let s = rec.stop().unwrap();
     assert_eq!((s.blocks, s.samples), (1, 4));
     assert_eq!(s.read_error.as_deref(), Some("сбой"));
-    assert_eq!(read_back(t.path()), expected(&[(0.1, 4)]));
+    assert_eq!(read_back(t.path()), ramp(0.1, 4));
 }
 
 #[test]
@@ -246,4 +253,64 @@ fn compute_offset_positive_and_negative() {
     let b = a + Duration::from_millis(250);
     assert!((compute_offset(a, b) - 0.25).abs() < 1e-9);
     assert!((compute_offset(b, a) + 0.25).abs() < 1e-9);
+}
+
+#[test]
+fn ramp_blocks_detect_swaps() {
+    // The helper itself: L and R differ, and samples differ inside a block.
+    let b = ramp(0.5, 4);
+    assert_ne!(b[0], b[1], "left != right");
+    assert_ne!(b[0], b[2], "frames differ");
+    let mut swapped = b.clone();
+    swapped.swap(0, 1);
+    assert_ne!(swapped, b);
+}
+
+#[test]
+fn factory_panic_is_a_thread_error() {
+    let t = Tmp::new("panic.wav");
+    let r = AudioRecorder::start_with(
+        || -> Result<Fake, String> { panic!("сбой фабрики") },
+        t.path(),
+    );
+    assert!(matches!(r, Err(AudioError::Thread)), "{:?}", r.map(|_| ()));
+}
+
+#[test]
+fn unwritable_wav_is_a_wav_error() {
+    let t = Tmp::new("unwritable.wav");
+    let path = t.path().with_file_name("нет-такой-папки").join("a.wav");
+    let (make, _, _) = fake(Vec::new());
+    match AudioRecorder::start_with(make, &path) {
+        Err(e @ AudioError::Wav(_)) => assert!(e.to_string().contains("WAV"), "{e}"),
+        other => panic!(
+            "ожидалась AudioError::Wav, получено {:?}",
+            other.map(|_| ())
+        ),
+    }
+    assert!(!path.exists());
+}
+
+#[test]
+fn source_is_stopped_explicitly_before_the_wav_is_closed() {
+    struct Stoppable {
+        stopped: Arc<AtomicUsize>,
+    }
+    impl SampleSource for Stoppable {
+        fn read(&mut self, _t: u32) -> Result<Vec<f32>, String> {
+            std::thread::sleep(Duration::from_millis(2));
+            Ok(Vec::new())
+        }
+        fn stop(self) -> Result<(), String> {
+            self.stopped.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let t = Tmp::new("stopped.wav");
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let s = stopped.clone();
+    let rec = AudioRecorder::start_with(move || Ok(Stoppable { stopped: s }), t.path()).unwrap();
+    assert_eq!(stopped.load(Ordering::SeqCst), 0);
+    rec.stop().unwrap();
+    assert_eq!(stopped.load(Ordering::SeqCst), 1, "stop() called once");
 }

@@ -26,11 +26,23 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 pub trait SampleSource {
     /// Пустой вектор значит «данных нет»; это не ошибка.
     fn read(&mut self, timeout_ms: u32) -> Result<Vec<f32>, String>;
+
+    /// Явная остановка перед закрытием WAV (по умолчанию ничего не делает).
+    fn stop(self) -> Result<(), String>
+    where
+        Self: Sized,
+    {
+        Ok(())
+    }
 }
 
 impl SampleSource for procear::Capture {
     fn read(&mut self, timeout_ms: u32) -> Result<Vec<f32>, String> {
         procear::Capture::read(self, timeout_ms).map_err(|e| e.to_string())
+    }
+
+    fn stop(self) -> Result<(), String> {
+        procear::Capture::stop(self).map_err(|e| e.to_string())
     }
 }
 
@@ -86,6 +98,8 @@ pub struct AudioRecorder {
     stop: Arc<AtomicBool>,
     done: Receiver<Result<AudioSummary, AudioError>>,
     handle: Option<JoinHandle<()>>,
+    /// Сколько ждать поток при остановке ([`JOIN_TIMEOUT`]; короче только в тестах).
+    join_timeout: Duration,
 }
 
 impl AudioRecorder {
@@ -144,6 +158,7 @@ impl AudioRecorder {
                 stop,
                 done: done_rx,
                 handle: Some(handle),
+                join_timeout: JOIN_TIMEOUT,
             }),
             Ok(Err(e)) => {
                 let _ = handle.join();
@@ -167,7 +182,7 @@ impl AudioRecorder {
         let Some(handle) = self.handle.take() else {
             return Err(AudioError::Thread);
         };
-        match self.done.recv_timeout(JOIN_TIMEOUT) {
+        match self.done.recv_timeout(self.join_timeout) {
             Ok(r) => {
                 let _ = handle.join();
                 r
@@ -229,10 +244,46 @@ fn record_loop<S: SampleSource>(
             break;
         }
     }
-    drop(src);
+    // Ошибка остановки источника не портит уже записанный звук: WAV закрывается всё равно.
+    let _ = src.stop();
     let fin = writer.finalize().map_err(wav_err);
     match (write_err, fin) {
         (Some(e), _) | (None, Err(e)) => Err(e),
         (None, Ok(())) => Ok(sum),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every read takes `delay`: longer than the stop timeout below.
+    struct Slow(Duration);
+
+    impl SampleSource for Slow {
+        fn read(&mut self, _timeout_ms: u32) -> Result<Vec<f32>, String> {
+            std::thread::sleep(self.0);
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn stop_gives_up_after_the_timeout_with_a_thread_error() {
+        let dir = std::env::temp_dir().join(format!("wincap-audio-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("slow.wav");
+        let read = Duration::from_millis(400);
+        let mut rec = AudioRecorder::start_with(move || Ok(Slow(read)), &wav).unwrap();
+        rec.join_timeout = Duration::from_millis(50);
+        let t = Instant::now();
+        let r = rec.stop();
+        assert!(matches!(r, Err(AudioError::Thread)), "{r:?}");
+        assert!(
+            t.elapsed() < read,
+            "returned after the short timeout, not the read"
+        );
+        // Let the detached thread close the WAV, then clean up.
+        std::thread::sleep(read + Duration::from_millis(150));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

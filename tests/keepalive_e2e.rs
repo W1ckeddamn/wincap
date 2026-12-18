@@ -6,11 +6,11 @@ use std::thread;
 use std::time::Duration;
 
 use wincap::keepalive::KeepAlive;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, IsIconic, MSG, PostThreadMessageW, SW_MINIMIZE, SW_SHOWNOACTIVATE, ShowWindow,
+    GetMessageW, GetWindowRect, IsIconic, IsZoomed, SW_MAXIMIZE, MSG, PostThreadMessageW, SW_MINIMIZE, SW_SHOWNOACTIVATE, ShowWindow,
     TranslateMessage, WM_QUIT, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::w;
@@ -65,6 +65,27 @@ impl TestWindow {
         }
     }
 
+    fn maximize(&self) {
+        // SAFETY: plain call on our own window.
+        unsafe {
+            let _ = ShowWindow(self.h(), SW_MAXIMIZE);
+        }
+    }
+
+    fn zoomed(&self) -> bool {
+        // SAFETY: plain query on our own window.
+        unsafe { IsZoomed(self.h()).as_bool() }
+    }
+
+    fn rect(&self) -> (i32, i32, i32, i32) {
+        let mut r = RECT::default();
+        // SAFETY: `r` lives on the stack for the call.
+        unsafe {
+            let _ = GetWindowRect(self.h(), &mut r);
+        }
+        (r.left, r.top, r.right, r.bottom)
+    }
+
     fn iconic(&self) -> bool {
         // SAFETY: plain query on our own window.
         unsafe { IsIconic(self.h()).as_bool() }
@@ -81,6 +102,16 @@ impl Drop for TestWindow {
             let _ = t.join();
         }
     }
+}
+
+fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+    for _ in 0..40 {
+        if cond() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    cond()
 }
 
 fn settle() {
@@ -103,8 +134,8 @@ fn minimize_is_reverted_paused_is_left_alone_and_drop_stops_it() {
 
     // 1. active: minimize is reverted, focus untouched
     win.minimize();
+    assert!(wait_until(|| !win.iconic()), "window must be restored");
     settle();
-    assert!(!win.iconic(), "window must be restored");
     assert_ne!(foreground(), win.hwnd, "window must not steal focus");
     assert_eq!(foreground(), fg_before, "foreground window must not change");
 
@@ -122,7 +153,7 @@ fn minimize_is_reverted_paused_is_left_alone_and_drop_stops_it() {
 
     // restore_now brings back a minimized window
     assert!(KeepAlive::restore_now(win.hwnd));
-    assert!(!win.iconic());
+    assert!(wait_until(|| !win.iconic()));
     assert!(!KeepAlive::restore_now(win.hwnd), "not minimized: nothing to do");
 
     // 4. after drop minimize sticks
@@ -140,4 +171,33 @@ fn minimize_is_reverted_paused_is_left_alone_and_drop_stops_it() {
 #[test]
 fn start_on_missing_window_fails() {
     assert!(KeepAlive::start(0x7FFF_FFF0).is_err());
+}
+
+#[test]
+fn maximized_window_comes_back_maximized_with_same_rect() {
+    let win = TestWindow::new();
+    win.maximize();
+    assert!(wait_until(|| win.zoomed()));
+    let rect_before = win.rect();
+    let fg_before = foreground();
+
+    let ka = KeepAlive::start(win.hwnd).expect("start");
+    win.minimize();
+    assert!(wait_until(|| !win.iconic()), "window must be restored");
+    settle();
+    assert!(win.zoomed(), "must come back maximized");
+    assert_eq!(win.rect(), rect_before, "rect must not change");
+    assert_eq!(foreground(), fg_before, "must not steal focus");
+    drop(ka);
+
+    // restore_now path as well
+    win.minimize();
+    settle();
+    assert!(win.iconic());
+    assert!(KeepAlive::restore_now(win.hwnd));
+    assert!(wait_until(|| !win.iconic()));
+    settle();
+    assert!(win.zoomed());
+    assert_eq!(win.rect(), rect_before);
+    assert_eq!(foreground(), fg_before);
 }

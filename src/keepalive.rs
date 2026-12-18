@@ -2,7 +2,7 @@
 //!
 //! Отдельный поток с message loop ставит `SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART)` только
 //! для целевого окна. Когда окно сворачивается, оно возвращается через
-//! `ShowWindow(SW_SHOWNOACTIVATE)` и уходит на задний план `SetWindowPos(HWND_BOTTOM, ...)`
+//! `ShowWindowAsync(SW_SHOWNOACTIVATE)` и уходит на задний план `SetWindowPos(HWND_BOTTOM, ...)`
 //! без активации, перемещения и изменения размера. Фокус не отбирается.
 //!
 //! Горячая клавиша `Ctrl+Alt+P` переключает паузу. Пока защита на паузе, сворачивание не
@@ -24,7 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MINIMIZESTART, GetMessageW, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic,
     IsWindow, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindowAsync, WINEVENT_OUTOFCONTEXT,
     WM_HOTKEY, WM_QUIT,
 };
 
@@ -143,7 +143,9 @@ impl KeepAlive {
     }
 
     /// Разовое возвращение уже свёрнутого окна (при старте записи). Возвращает `true`,
-    /// если окно было свёрнуто. Без активации, перемещения и изменения размера.
+    /// если окно было свёрнуто и возврат ЗАПРОШЕН. Вызовы асинхронные и не блокируются даже
+    /// на зависшем окне: окно вернётся чуть позже, когда его поток обработает сообщение.
+    /// Без активации, перемещения и изменения размера; развёрнутое окно возвращается развёрнутым.
     pub fn restore_now(hwnd: isize) -> bool {
         restore(HWND(hwnd as *mut _))
     }
@@ -181,7 +183,7 @@ fn restore(hwnd: HWND) -> bool {
         if !IsWindow(Some(hwnd)).as_bool() || !IsIconic(hwnd).as_bool() {
             return false;
         }
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_BOTTOM),
@@ -189,7 +191,7 @@ fn restore(hwnd: HWND) -> bool {
             0,
             0,
             0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
         );
     }
     true

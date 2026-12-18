@@ -24,6 +24,8 @@ pub struct EncodeOptions {
     pub preset: Option<String>,
     /// Фрагментированный MP4: файл проигрывается, даже если запись оборвана.
     pub fragmented: bool,
+    /// Во сколько раз уменьшить кадр (`--scale`): `1.0` — не менять, меньше — уменьшить.
+    pub scale: f64,
 }
 
 #[derive(Debug)]
@@ -203,6 +205,18 @@ pub fn output_size(width: u32, height: u32) -> (u32, u32) {
     (even_down(width), even_down(height))
 }
 
+/// Размер видео в файле с учётом `--scale`: сначала обрезка до чётного, потом уменьшение
+/// (результат тоже чётный, не меньше 2). Масштаб `>= 1` ничего не меняет: увеличивать нечего.
+pub fn scaled_output_size(width: u32, height: u32, scale: f64) -> (u32, u32) {
+    let (w, h) = output_size(width, height);
+    // NaN тоже «не уменьшать».
+    if scale.partial_cmp(&1.0) != Some(std::cmp::Ordering::Less) {
+        return (w, h);
+    }
+    let shrink = |v: u32| even_down((f64::from(v) * scale).round() as u32);
+    (shrink(w), shrink(h))
+}
+
 /// Путь для ffmpeg как `file:<путь>`, без преобразования в UTF-8: имя, начинающееся с `-`,
 /// иначе было бы принято за ключ, а `что-то:` в начале — за протокол.
 pub(crate) fn file_arg(path: &Path) -> OsString {
@@ -213,6 +227,7 @@ pub(crate) fn file_arg(path: &Path) -> OsString {
 
 pub fn build_args(o: &EncodeOptions) -> Vec<OsString> {
     let (ew, eh) = output_size(o.width, o.height);
+    let (sw, sh) = scaled_output_size(o.width, o.height, o.scale);
     let mut args: Vec<String> = vec!["-loglevel".to_string(), "error".into()];
     if o.vfr {
         // Метка времени кадра — момент, когда ffmpeg его прочитал; частоту не навязываем.
@@ -233,7 +248,12 @@ pub fn build_args(o: &EncodeOptions) -> Vec<OsString> {
         "-i".into(),
         "-".into(),
         "-vf".into(),
-        format!("crop={ew}:{eh}:0:0"),
+        if (sw, sh) == (ew, eh) {
+            format!("crop={ew}:{eh}:0:0")
+        } else {
+            // `area` усредняет пиксели при уменьшении: без неё текст превращается в кашу.
+            format!("crop={ew}:{eh}:0:0,scale={sw}:{sh}:flags=area")
+        },
     ]);
     if o.vfr {
         args.extend(["-fps_mode".into(), "vfr".into()]);

@@ -705,6 +705,7 @@ fn stop_flag_finalises_file() {
             vfr: false,
             preset: None,
             fragment: true,
+            scale: 1.0,
         },
         stop,
     )
@@ -1296,6 +1297,7 @@ fn audio_for_missing_process_keeps_video() {
             vfr: false,
             preset: None,
             fragment: true,
+            scale: 1.0,
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -1344,6 +1346,7 @@ fn stop_flag_with_audio_finalises_file() {
             vfr: false,
             preset: None,
             fragment: true,
+            scale: 1.0,
         },
         stop,
     )
@@ -1504,6 +1507,7 @@ fn record_in_process(win: &TestWindow, out: &Path, secs: u64, audio: bool) -> Re
             vfr: false,
             preset: None,
             fragment: true,
+            scale: 1.0,
         },
         Arc::new(AtomicBool::new(false)),
     )
@@ -1807,4 +1811,35 @@ fn codec_auto_records_a_playable_clip_with_the_chosen_codec() {
     let p = probe(&t, &file);
     assert!(p.frames >= 40, "frames: {}", p.frames);
     assert_decodes_cleanly(&t, &file);
+}
+
+#[test]
+fn scale_halves_the_video_size() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new("scalehalf");
+    let full = out_path("scalefull");
+    let half = out_path("scalehalfout");
+    let run = |out: &Path, extra: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+        cmd.args(["record", &win.title, "-d", "1"])
+            .args(extra)
+            .arg("-o")
+            .arg(out);
+        let (ok, stdout, stderr) = spawn(cmd).finish(Duration::from_secs(20));
+        assert!(ok, "{stdout}\n{stderr}");
+        stdout
+    };
+    run(&full, &[]);
+    let stdout = run(&half, &["--scale", "0.5"]);
+    let (f, h) = (probe(&t, &full), probe(&t, &half));
+    assert_eq!(
+        (h.width, h.height),
+        ((f.width / 2) & !1, (f.height / 2) & !1),
+        "{f:?} {h:?}"
+    );
+    assert!(
+        stdout.contains(&format!("{}x{}", h.width, h.height)),
+        "{stdout}"
+    );
+    assert!(h.frames >= 20, "frames: {}", h.frames);
 }

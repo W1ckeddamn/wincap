@@ -18,6 +18,7 @@ fn opts(width: u32, height: u32) -> EncodeOptions {
         vfr: false,
         preset: None,
         fragmented: false,
+        scale: 1.0,
     }
 }
 
@@ -496,4 +497,32 @@ fn auto_codec_picks_the_first_listed_working_encoder() {
     assert_eq!(choose_codec(listing, |c| c != "h264_nvenc"), "h264_qsv");
     assert_eq!(choose_codec(listing, |_| false), "libx264");
     assert_eq!(choose_codec("", |_| true), "libx264");
+}
+
+#[test]
+fn scaled_size_is_even_never_grows_and_never_collapses() {
+    use wincap::encode::scaled_output_size;
+    assert_eq!(scaled_output_size(1920, 1080, 1.0), (1920, 1080));
+    assert_eq!(scaled_output_size(1920, 1080, 0.5), (960, 540));
+    // Odd input is cropped to even first, then scaled to an even size again.
+    assert_eq!(scaled_output_size(1001, 601, 0.5), (500, 300));
+    assert_eq!(scaled_output_size(1000, 600, 0.333), (332, 200));
+    assert_eq!(scaled_output_size(100, 100, 2.0), (100, 100));
+    assert_eq!(scaled_output_size(100, 100, f64::NAN), (100, 100));
+    assert_eq!(scaled_output_size(4, 4, 0.1), (2, 2));
+}
+
+#[test]
+fn scale_adds_an_area_scaler_after_the_crop_only_when_shrinking() {
+    let mut o = opts(1920, 1080);
+    o.scale = 0.5;
+    let args = build_args(&o);
+    assert!(
+        has_pair(&args, "-vf", "crop=1920:1080:0:0,scale=960:540:flags=area"),
+        "{args:?}"
+    );
+    // The raw input stays full size: ffmpeg does the scaling.
+    assert!(has_pair(&args, "-s", "1920x1080"), "{args:?}");
+    let plain = build_args(&opts(1920, 1080));
+    assert!(has_pair(&plain, "-vf", "crop=1920:1080:0:0"), "{plain:?}");
 }

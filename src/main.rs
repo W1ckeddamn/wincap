@@ -82,6 +82,10 @@ enum Cmd {
         /// если запись оборвана, но некоторые редакторы его не любят)
         #[arg(long)]
         no_fragment: bool,
+        /// Уменьшить кадр: доля от 0.1 до 1 (0.5 — вдвое по каждой стороне). Файл меньше,
+        /// кодирование легче; 1 — без изменений
+        #[arg(long, default_value_t = 1.0, value_parser = parse_scale)]
+        scale: f64,
     },
     /// Проверить окружение без записи: ffmpeg, захват окон, рамку, кодек и звук
     Doctor {
@@ -114,6 +118,19 @@ fn parse_fps(s: &str) -> Result<u32, String> {
 
 fn parse_crf(s: &str) -> Result<u32, String> {
     parse_in_range(s, 0..=MAX_CRF)
+}
+
+/// Доля уменьшения кадра: число от 0.1 до 1.
+fn parse_scale(s: &str) -> Result<f64, String> {
+    let v: f64 = s
+        .trim()
+        .replace(',', ".")
+        .parse()
+        .map_err(|_| format!("«{s}» — не число"))?;
+    if !(0.1..=1.0).contains(&v) {
+        return Err("масштаб должен быть от 0.1 до 1 (например, 0.5)".into());
+    }
+    Ok(v)
 }
 
 /// Положительное конечное число секунд, можно дробное.
@@ -170,6 +187,7 @@ fn main() -> ExitCode {
             vfr,
             preset,
             no_fragment,
+            scale,
         } => run_record(RecordArgs {
             window,
             output: output.unwrap_or_else(default_output),
@@ -184,6 +202,7 @@ fn main() -> ExitCode {
             vfr,
             preset,
             fragment: !no_fragment,
+            scale,
         }),
         Cmd::Doctor { codec } => run_doctor(&codec),
     }
@@ -279,6 +298,7 @@ struct RecordArgs {
     vfr: bool,
     preset: Option<String>,
     fragment: bool,
+    scale: f64,
 }
 
 /// Код выхода: 0, если записан хотя бы один кадр (в том числе когда окно закрылось посреди
@@ -360,6 +380,7 @@ fn run_record(a: RecordArgs) -> ExitCode {
         vfr: a.vfr,
         preset: a.preset.clone(),
         fragment: a.fragment,
+        scale: a.scale,
     };
     match record(opts, stop) {
         Ok(s) => {
@@ -426,7 +447,7 @@ fn second_ctrl_c_message(output: &std::path::Path, audio: bool) -> String {
 mod tests {
     use super::{
         AudioOutcome, WindowInfo, audio_suffix, default_output, list_line, parse_crf,
-        parse_duration, parse_fps, second_ctrl_c_message, timestamped_name,
+        parse_duration, parse_fps, parse_scale, second_ctrl_c_message, timestamped_name,
     };
     use std::path::Path;
 
@@ -470,6 +491,16 @@ mod tests {
         assert_eq!(parse_crf("0"), Ok(0));
         assert_eq!(parse_crf("51"), Ok(51));
         assert!(parse_crf("52").unwrap_err().contains("от 0 до 51"));
+    }
+
+    #[test]
+    fn scale_accepts_a_fraction_and_rejects_the_rest() {
+        assert_eq!(parse_scale("0.5").unwrap(), 0.5);
+        assert_eq!(parse_scale("0,75").unwrap(), 0.75);
+        assert_eq!(parse_scale("1").unwrap(), 1.0);
+        for bad in ["0", "0.05", "1.5", "-1", "abc", "nan", ""] {
+            assert!(parse_scale(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

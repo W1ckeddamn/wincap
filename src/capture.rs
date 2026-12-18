@@ -23,8 +23,8 @@ pub use crate::capture_audio::AudioOutcome;
 use crate::capture_audio::{AudioSession, plan_outputs};
 use crate::doctor::resolve_codec;
 use crate::encode::{
-    CODEC_AUTO, EncodeError, EncodeOptions, Encoder, default_preset, find_ffmpeg, output_size,
-    supports_fragmented,
+    CODEC_AUTO, EncodeError, EncodeOptions, Encoder, default_preset, find_ffmpeg,
+    scaled_output_size, supports_fragmented,
 };
 use crate::frames::{BlackDetector, Pacer, fit_frame_swap};
 use crate::keepalive::KeepAlive;
@@ -72,6 +72,8 @@ pub struct RecordOptions {
     pub preset: Option<String>,
     /// Писать фрагментированный MP4 (где контейнер это позволяет).
     pub fragment: bool,
+    /// Во сколько раз уменьшить кадр (`--scale`, `1.0` — не менять).
+    pub scale: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -505,6 +507,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         fragmented: opts.fragment && supports_fragmented(&video_target),
         output: video_target,
         vfr: opts.vfr,
+        scale: opts.scale,
     };
     let encode_err = |err| CaptureError::Encode {
         err,
@@ -514,7 +517,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     if let Some(a) = audio.as_mut() {
         a.video_started();
     }
-    let (out_w, out_h) = output_size(width, height);
+    let (out_w, out_h) = scaled_output_size(width, height, opts.scale);
     println!("Запись началась: {out_w}x{out_h}. Остановка — Ctrl+C.");
 
     let mut pacer = Pacer::new(opts.fps);

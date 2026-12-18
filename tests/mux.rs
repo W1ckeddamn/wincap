@@ -1,13 +1,14 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use wincap::encode::find_ffmpeg;
-use wincap::mux::{build_mux_args, mux, temp_paths};
+use wincap::mux::{MuxError, build_mux_args, mux, temp_paths};
 
-fn s(v: &[String]) -> Vec<&str> {
-    v.iter().map(String::as_str).collect()
+fn s(v: &[OsString]) -> Vec<&str> {
+    v.iter().map(|a| a.to_str().unwrap()).collect()
 }
 
-fn pos(args: &[String], needle: &str) -> usize {
+fn pos(args: &[OsString], needle: &str) -> usize {
     args.iter()
         .position(|a| a == needle)
         .unwrap_or_else(|| panic!("нет {needle} в {args:?}"))
@@ -24,8 +25,11 @@ fn args_use_itsoffset_for_late_audio() {
     let i = pos(&a, "-itsoffset");
     assert_eq!(a[i + 1], "0.500");
     // смещение стоит прямо перед аудиовходом (вторым -i) и его -ignore_length
-    assert_eq!(s(&a[i + 2..i + 6]), ["-ignore_length", "1", "-i", "a.wav"]);
-    assert!(!a.contains(&"-ss".to_string()));
+    assert_eq!(
+        s(&a[i + 2..i + 6]),
+        ["-ignore_length", "1", "-i", "file:a.wav"]
+    );
+    assert!(!a.iter().any(|x| x == "-ss"));
 }
 
 #[test]
@@ -38,8 +42,11 @@ fn args_trim_start_for_early_audio() {
     );
     let i = pos(&a, "-ss");
     assert_eq!(a[i + 1], "1.250");
-    assert_eq!(s(&a[i + 2..i + 6]), ["-ignore_length", "1", "-i", "a.wav"]);
-    assert!(!a.contains(&"-itsoffset".to_string()));
+    assert_eq!(
+        s(&a[i + 2..i + 6]),
+        ["-ignore_length", "1", "-i", "file:a.wav"]
+    );
+    assert!(!a.iter().any(|x| x == "-itsoffset"));
 }
 
 #[test]
@@ -50,8 +57,8 @@ fn zero_offset_has_no_offset_flag() {
         0.0,
         Path::new("o.mp4"),
     );
-    assert!(!a.contains(&"-itsoffset".to_string()));
-    assert!(!a.contains(&"-ss".to_string()));
+    assert!(!a.iter().any(|x| x == "-itsoffset"));
+    assert!(!a.iter().any(|x| x == "-ss"));
 }
 
 #[test]
@@ -68,12 +75,12 @@ fn args_map_and_codecs() {
             "-loglevel",
             "error",
             "-i",
-            "v.mp4",
+            "file:v.mp4",
             // длина data в заголовке WAV (u32) переполняется на ~3,1 ч: читать до конца файла
             "-ignore_length",
             "1",
             "-i",
-            "a.wav",
+            "file:a.wav",
             "-map",
             "0:v:0",
             "-map",
@@ -86,9 +93,64 @@ fn args_map_and_codecs() {
             "apad",
             "-shortest",
             "-y",
-            "o.mp4"
+            "file:o.mp4"
         ]
     );
+}
+
+#[test]
+fn paths_go_to_ffmpeg_as_files() {
+    // A name starting with '-' is not an option, a "x:" prefix is not a protocol.
+    let a = build_mux_args(
+        Path::new("-v.mp4"),
+        Path::new(r"C:\з п\a.wav"),
+        0.0,
+        Path::new("-o.mp4"),
+    );
+    assert_eq!(a[3], "file:-v.mp4");
+    assert!(a.iter().any(|x| x == r"file:C:\з п\a.wav"), "{a:?}");
+    assert_eq!(a.last().unwrap(), "file:-o.mp4");
+}
+
+#[test]
+fn temp_paths_edge_names() {
+    let (v, a) = temp_paths(Path::new("x.mp4"));
+    assert_eq!(v, PathBuf::from("x.mp4.video.tmp.mp4"));
+    assert_eq!(a, PathBuf::from("x.mp4.audio.tmp.wav"));
+    // An output that already looks like a temp name still gets distinct temps.
+    let out = Path::new("a.video.tmp.mp4");
+    let (v, a) = temp_paths(out);
+    assert_eq!(v, PathBuf::from("a.video.tmp.mp4.video.tmp.mp4"));
+    assert_eq!(a, PathBuf::from("a.video.tmp.mp4.audio.tmp.wav"));
+    assert_ne!(v, out);
+    // A trailing dot is kept as written (suffix appended to the full name).
+    let (v, a) = temp_paths(Path::new(r"D:\out."));
+    assert_eq!(v, PathBuf::from(r"D:\out..video.tmp.mp4"));
+    assert_eq!(a, PathBuf::from(r"D:\out..audio.tmp.wav"));
+}
+
+#[test]
+fn output_equal_to_an_input_is_refused() {
+    // No ffmpeg needed: refused before anything is started.
+    let ffmpeg = Path::new(r"C:\нет\ffmpeg.exe");
+    let (v, a) = (Path::new("v.mp4"), Path::new("a.wav"));
+    let err = mux(ffmpeg, v, a, 0.0, v).unwrap_err();
+    assert!(matches!(err, MuxError::SameFile(_)), "{err:?}");
+    assert!(err.to_string().contains("совпадает"), "{err}");
+    assert!(matches!(
+        mux(ffmpeg, v, a, 0.0, a),
+        Err(MuxError::SameFile(_))
+    ));
+    // The same existing file spelled differently is caught too.
+    let d = Dir::new("same");
+    let video = d.0.join("v.mp4");
+    std::fs::write(&video, b"VIDEO").unwrap();
+    let other_spelling = d.0.join(".").join("V.MP4");
+    assert!(matches!(
+        mux(ffmpeg, &video, a, 0.0, &other_spelling),
+        Err(MuxError::SameFile(_))
+    ));
+    assert_eq!(std::fs::read(&video).unwrap(), b"VIDEO");
 }
 
 #[test]
@@ -119,7 +181,7 @@ fn tools() -> Option<(PathBuf, PathBuf)> {
     let ffmpeg = match find_ffmpeg() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("пропуск: ffmpeg не найден ({e})");
+            eprintln!("SKIPPED: ffmpeg не найден ({e})");
             return None;
         }
     };
@@ -130,7 +192,7 @@ fn tools() -> Option<(PathBuf, PathBuf)> {
     if Command::new("ffprobe").arg("-version").output().is_ok() {
         return Some((ffmpeg, PathBuf::from("ffprobe")));
     }
-    eprintln!("пропуск: ffprobe не найден");
+    eprintln!("SKIPPED: ffprobe не найден");
     None
 }
 
@@ -297,13 +359,30 @@ fn make_marker_wav(ffmpeg: &Path, path: &Path, silence: u32, tone: u32) {
 /// Моно-сэмплы аудиодорожки файла (f32, 48000), как их отдаёт декодер, без дополнения
 /// ведущей паузы: момент первого сэмпла = `start_time` потока.
 fn decode_audio(ffmpeg: &Path, file: &Path) -> Vec<f32> {
+    decode(ffmpeg, file, &[])
+}
+
+/// То же, но с t=0 файла: пауза до `start_time` дорожки заполнена декодером тишиной
+/// (`aresample=async=1:first_pts=0`), поэтому сэмпл i — это момент i/48000 выхода.
+fn decode_audio_from_zero(ffmpeg: &Path, file: &Path) -> Vec<f32> {
+    decode(ffmpeg, file, &["-af", "aresample=async=1:first_pts=0"])
+}
+
+fn decode(ffmpeg: &Path, file: &Path, filter: &[&str]) -> Vec<f32> {
     let out = Command::new(ffmpeg)
         .args(["-v", "error", "-i"])
         .arg(file)
-        .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"])
+        .arg("-vn")
+        .args(filter)
+        .args(["-ac", "1", "-ar", "48000", "-f", "f32le", "-"])
         .output()
         .unwrap();
-    assert!(out.status.success());
+    assert!(
+        out.status.success(),
+        "ffmpeg не декодировал звук {}: {}",
+        file.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
     out.stdout
         .as_chunks::<4>()
         .0
@@ -349,9 +428,15 @@ fn mux_late_audio_is_delayed_by_content() {
     assert!((duration(&info) - 3.0).abs() < 0.2, "{info}");
     let t0 = audio_start(&info);
     assert!((t0 - 1.0).abs() < 0.1, "start_time звука {t0}: {info}");
-    let s = decode_audio(&ffmpeg, &o);
-    let head = rms(&s, t0, 0.0, 0.75);
-    let tail = rms(&s, t0, 1.3, 2.7);
+    // Вход звучит с самого начала: та же проверка тишины на нём не проходит, значит она
+    // различает сдвинутый звук и несдвинутый.
+    let input_head = rms(&decode_audio(&ffmpeg, &a), 0.0, 0.0, 0.75);
+    assert!(input_head > TONE, "вход звучит с t=0: {input_head}");
+    // Декодированный с t=0 выход (пауза заполнена реальными сэмплами, а не считается тишиной
+    // по определению): первые 0.75 с тихие, после смещения тон.
+    let s = decode_audio_from_zero(&ffmpeg, &o);
+    let head = rms(&s, 0.0, 0.0, 0.75);
+    let tail = rms(&s, 0.0, 1.3, 2.7);
     assert!(head < SILENT, "первые 0.75 с должны быть тишиной: {head}");
     assert!(tail > TONE, "после смещения должен быть тон: {tail}");
 }

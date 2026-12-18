@@ -22,7 +22,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_FAKE_MINIMIZESTART: u32 = WM_APP + 1;
 use windows::core::w;
 
+/// Тесты этого файла идут параллельно, а окно соседнего теста при создании и сворачивании
+/// перехватывает фокус: проверки «фокус не украден» ложно падали. Окно держит эту блокировку всю
+/// свою жизнь, так что одновременно существует не больше одного окна.
+static WINDOW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct TestWindow {
+    // Объявлено первым: освобождается после остальных полей (после закрытия окна в Drop).
+    _serial: std::sync::MutexGuard<'static, ()>,
     hwnd: isize,
     thread_id: u32,
     thread: Option<thread::JoinHandle<()>>,
@@ -30,6 +37,7 @@ struct TestWindow {
 
 impl TestWindow {
     fn new() -> TestWindow {
+        let serial = WINDOW_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let (tx, rx) = mpsc::channel();
         let thread = thread::spawn(move || unsafe {
             // SAFETY: predefined STATIC class, window lives and dies on this thread.
@@ -68,6 +76,7 @@ impl TestWindow {
         });
         let (hwnd, thread_id) = rx.recv().unwrap();
         TestWindow {
+            _serial: serial,
             hwnd,
             thread_id,
             thread: Some(thread),

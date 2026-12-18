@@ -1,0 +1,20 @@
+[package]
+name = "wincap"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Record the picture of a single Windows window (Windows Graphics Capture + ffmpeg)"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+sysinfo = "0.40.5"
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
+
+[lib]
+name = "wincap"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wincap"
+path = "src/main.rs"

@@ -1,0 +1,115 @@
+use std::collections::HashMap;
+
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::core::BOOL;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub process: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub minimized: bool,
+}
+
+/// Подстрока в заголовке или имени процесса без учёта регистра; пустая строка возвращает все окна.
+pub fn filter_windows<'a>(all: &'a [WindowInfo], needle: &str) -> Vec<&'a WindowInfo> {
+    let needle = needle.to_lowercase();
+    all.iter()
+        .filter(|w| {
+            needle.is_empty()
+                || w.title.to_lowercase().contains(&needle)
+                || w.process.to_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
+/// Видимые окна верхнего уровня с непустым заголовком, без cloaked и tool-окон.
+pub fn list_windows() -> Vec<WindowInfo> {
+    let mut hwnds: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only dereferences `lparam` as the `Vec` that outlives this call.
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut Vec<HWND> as isize));
+    }
+
+    let procs = process_names();
+    let mut out: Vec<WindowInfo> = hwnds.into_iter().filter_map(|h| describe(h, &procs)).collect();
+    out.sort_by_key(|w| (w.pid, w.hwnd));
+    out
+}
+
+unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` is the `&mut Vec<HWND>` passed by `list_windows`.
+    let v = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+    v.push(hwnd);
+    BOOL(1)
+}
+
+fn process_names() -> HashMap<u32, String> {
+    use sysinfo::{ProcessRefreshKind, RefreshKind, System};
+    match System::new_with_specifics(
+        RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()),
+    ) {
+        Ok(sys) => sys
+            .processes()
+            .values()
+            .map(|p| (p.pid().as_u32(), p.name().to_string_lossy().into_owned()))
+            .collect(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+fn describe(hwnd: HWND, procs: &HashMap<u32, String>) -> Option<WindowInfo> {
+    // SAFETY: plain Win32 queries on a window handle; stale handles just make the calls fail.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW.0 != 0 {
+            return None;
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return None;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        if title.trim().is_empty() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        Some(WindowInfo {
+            hwnd: hwnd.0 as isize,
+            pid,
+            process: procs.get(&pid).cloned().unwrap_or_default(),
+            title,
+            width: (rect.right - rect.left).max(0) as u32,
+            height: (rect.bottom - rect.top).max(0) as u32,
+            minimized: IsIconic(hwnd).as_bool(),
+        })
+    }
+}

@@ -469,3 +469,31 @@ fn a_killed_ffmpeg_leaves_a_playable_fragmented_file() {
         "a plain MP4 killed mid-write has no moov: {plain:?}"
     );
 }
+
+#[test]
+fn quality_args_follow_the_codec() {
+    use wincap::encode::quality_args;
+    assert_eq!(quality_args("libx264", 20), ["-crf", "20"]);
+    assert_eq!(quality_args("something_new", 7), ["-crf", "7"]);
+    assert_eq!(
+        quality_args("h264_nvenc", 20),
+        ["-rc", "vbr", "-cq", "20", "-b:v", "0"]
+    );
+    assert_eq!(quality_args("h264_qsv", 18), ["-global_quality", "18"]);
+    assert!(quality_args("h264_amf", 22).contains(&"-qp_i".to_string()));
+    // The x264 path of build_args is unchanged.
+    assert!(has_pair(&build_args(&opts(64, 64)), "-crf", "20"));
+}
+
+#[test]
+fn auto_codec_picks_the_first_listed_working_encoder() {
+    use wincap::doctor::{choose_codec, encoder_listed};
+    let listing = " V....D h264_amf  AMD\n V....D h264_nvenc NVIDIA\n V..... h264_qsv Intel\n";
+    assert!(encoder_listed(listing, "h264_nvenc"));
+    assert!(!encoder_listed(listing, "hevc_nvenc"));
+    assert_eq!(choose_codec(listing, |_| true), "h264_nvenc");
+    // nvenc listed but no GPU: falls through to the next one that works.
+    assert_eq!(choose_codec(listing, |c| c != "h264_nvenc"), "h264_qsv");
+    assert_eq!(choose_codec(listing, |_| false), "libx264");
+    assert_eq!(choose_codec("", |_| true), "libx264");
+}

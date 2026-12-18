@@ -13,14 +13,15 @@ use std::time::{Duration, Instant};
 use crate::audio::MIN_PROCESS_AUDIO_BUILD;
 use crate::capture::MIN_BORDERLESS_BUILD;
 use crate::encode::{
-    DEFAULT_CRF, DEFAULT_FPS, EncodeError, EncodeOptions, FfmpegSource, build_args, locate_ffmpeg,
+    CODEC_AUTO, DEFAULT_CODEC, DEFAULT_CRF, DEFAULT_FPS, EncodeError, EncodeOptions, FfmpegSource,
+    build_args, locate_ffmpeg,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Сколько ждать ffmpeg в одной проверке; дольше — процесс убивается.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Сторона пробного кадра.
-const PROBE_SIZE: u32 = 64;
+const PROBE_SIZE: u32 = 256;
 /// Минимальная сборка Windows с Windows Graphics Capture для окон (Windows 10 1903).
 const MIN_WGC_BUILD: u32 = 18362;
 
@@ -380,6 +381,46 @@ fn unique_temp_mp4() -> PathBuf {
     std::env::temp_dir().join(format!("wincap-doctor-{}-{nanos}.mp4", std::process::id()))
 }
 
+/// Аппаратные кодеки, которые `--codec auto` пробует по порядку, прежде чем взять `libx264`.
+pub const AUTO_CANDIDATES: [&str; 3] = ["h264_nvenc", "h264_qsv", "h264_amf"];
+
+/// Есть ли кодировщик `name` в выводе `ffmpeg -encoders` (имя — второе слово строки).
+pub fn encoder_listed(listing: &str, name: &str) -> bool {
+    listing
+        .lines()
+        .any(|l| l.split_whitespace().nth(1) == Some(name))
+}
+
+/// Первый из [`AUTO_CANDIDATES`], который есть в `listing` и реально кодирует (`works`), иначе
+/// кодек по умолчанию.
+pub fn choose_codec(listing: &str, mut works: impl FnMut(&str) -> bool) -> &'static str {
+    AUTO_CANDIDATES
+        .into_iter()
+        .find(|c| encoder_listed(listing, c) && works(c))
+        .unwrap_or(DEFAULT_CODEC)
+}
+
+/// Кодек для записи: `requested`, а для `auto` — первый рабочий аппаратный или `libx264`.
+/// «Рабочий» — кодирует один пробный кадр (наличие в списке не значит, что есть видеокарта).
+pub fn resolve_codec(ffmpeg: &Path, requested: &str) -> String {
+    if requested != CODEC_AUTO {
+        return requested.to_string();
+    }
+    let listing = match run_ffmpeg(
+        ffmpeg,
+        &["-hide_banner".into(), "-encoders".into()],
+        Vec::new(),
+        PROBE_TIMEOUT,
+    ) {
+        Probe::Exited { stdout, .. } => stdout,
+        _ => String::new(),
+    };
+    choose_codec(&listing, |c| {
+        matches!(probe_codec(ffmpeg, c), Probe::Exited { code: Some(0), .. })
+    })
+    .to_string()
+}
+
 /// Кодирует один синтетический кадр так же, как `record`: те же аргументы `build_args`.
 fn probe_codec(ffmpeg: &Path, codec: &str) -> Probe {
     let tmp = TempFile(unique_temp_mp4());
@@ -449,16 +490,26 @@ pub fn run(codec: &str) -> Vec<Check> {
         }
     });
     let build = windows_build();
+    // `auto`: показать, какой кодек выбран, и проверить именно его.
+    let chosen = found
+        .as_ref()
+        .ok()
+        .map(|(path, _)| resolve_codec(path, codec));
+    let shown = chosen.as_deref().unwrap_or(codec);
     let probe = found
         .as_ref()
         .ok()
-        .map(|(path, _)| probe_codec(path, codec));
+        .map(|(path, _)| probe_codec(path, shown));
+    let mut codec_check = check_codec(shown, probe.as_ref());
+    if codec == CODEC_AUTO && chosen.is_some() {
+        codec_check.detail = format!("auto → {}", codec_check.detail);
+    }
     vec![
         check_ffmpeg(&found, version.as_deref()),
         check_wgc(wgc_supported()),
         check_dxgi(crate::backend_dxgi::probe_primary()),
         check_border(build),
-        check_codec(codec, probe.as_ref()),
+        codec_check,
         check_audio(build),
     ]
 }

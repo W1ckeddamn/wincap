@@ -21,8 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
 use crate::backend::{CaptureBackend, Shared, Source};
 pub use crate::capture_audio::AudioOutcome;
 use crate::capture_audio::{AudioSession, plan_outputs};
+use crate::doctor::resolve_codec;
 use crate::encode::{
-    EncodeError, EncodeOptions, Encoder, default_preset, find_ffmpeg, output_size,
+    CODEC_AUTO, EncodeError, EncodeOptions, Encoder, default_preset, find_ffmpeg, output_size,
     supports_fragmented,
 };
 use crate::frames::{BlackDetector, Pacer, fit_frame};
@@ -412,6 +413,11 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     if !window_alive(opts.hwnd) {
         return Err(CaptureError::WindowGone);
     }
+    // `--codec auto`: первый рабочий аппаратный кодек или libx264.
+    let codec = resolve_codec(&ffmpeg, &opts.codec);
+    if opts.codec == CODEC_AUTO {
+        println!("Кодек: {codec} (автовыбор).");
+    }
     let stopped = || stop.load(Ordering::SeqCst);
     // Нельзя открыть процесс (повышенные права) — проверка просто не выполняется.
     let identity = ProcessIdentity::capture(opts.pid);
@@ -491,11 +497,11 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         height,
         fps: opts.fps,
         crf: opts.crf,
-        codec: opts.codec.clone(),
+        codec: codec.clone(),
         preset: opts
             .preset
             .clone()
-            .or_else(|| default_preset(&opts.codec).map(String::from)),
+            .or_else(|| default_preset(&codec).map(String::from)),
         fragmented: opts.fragment && supports_fragmented(&video_target),
         output: video_target,
         vfr: opts.vfr,

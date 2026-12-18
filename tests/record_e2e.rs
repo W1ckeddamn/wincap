@@ -1789,3 +1789,22 @@ fn without_output_the_file_is_named_by_time_and_never_overwritten() {
     assert!(probe(&t, &dir.join(made[0])).frames >= 25);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn codec_auto_records_a_playable_clip_with_the_chosen_codec() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new("autocodec");
+    let file = out_path("autocodec");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+    cmd.args(["record", &win.title, "-d", "2", "--codec", "auto", "-o"])
+        .arg(&*file);
+    let (ok, stdout, stderr) = spawn(cmd).finish(Duration::from_secs(30));
+    assert!(ok, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("Кодек: ") && stdout.contains("(автовыбор)"),
+        "{stdout}"
+    );
+    let p = probe(&t, &file);
+    assert!(p.frames >= 40, "frames: {}", p.frames);
+    assert_decodes_cleanly(&t, &file);
+}

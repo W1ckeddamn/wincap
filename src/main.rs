@@ -53,7 +53,7 @@ enum Cmd {
         /// Качество x264 (0 — без потерь, 51 — худшее)
         #[arg(long, default_value_t = DEFAULT_CRF, value_parser = parse_crf)]
         crf: u32,
-        /// Видеокодек ffmpeg
+        /// Видеокодек ffmpeg; auto — первый рабочий аппаратный (nvenc, qsv, amf), иначе libx264
         #[arg(long, default_value = DEFAULT_CODEC)]
         codec: String,
         /// Не защищать окно от сворачивания

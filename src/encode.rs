@@ -164,6 +164,23 @@ fn even_down(v: u32) -> u32 {
     (v & !1).max(2)
 }
 
+/// Значение `--codec`, при котором кодек выбирается автоматически (см. `doctor::choose_codec`).
+pub const CODEC_AUTO: &str = "auto";
+
+/// Аргументы качества для кодека: у `libx264`/`libx265` это `-crf`, у аппаратных кодеков
+/// ту же шкалу (меньше — лучше) задают свои параметры; без них они пишут с битрейтом по
+/// умолчанию, и качество получается заметно хуже. Незнакомые кодеки получают `-crf`, как раньше.
+pub fn quality_args(codec: &str, crf: u32) -> Vec<String> {
+    let q = crf.to_string();
+    let v = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    match codec {
+        "h264_nvenc" | "hevc_nvenc" => v(&["-rc", "vbr", "-cq", &q, "-b:v", "0"]),
+        "h264_qsv" | "hevc_qsv" => v(&["-global_quality", &q]),
+        "h264_amf" | "hevc_amf" => v(&["-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-qp_b", &q]),
+        _ => v(&["-crf", &q]),
+    }
+}
+
 /// Пресет по умолчанию для кодека: у `libx264`/`libx265` без него работает тяжёлый `medium`,
 /// для экрана хватает `veryfast`. У остальных кодеков имена пресетов свои (у `nvenc` это
 /// `p1`..`p7` и т. д.), поэтому им по умолчанию ничего не передаётся.
@@ -221,14 +238,9 @@ pub fn build_args(o: &EncodeOptions) -> Vec<OsString> {
     if o.vfr {
         args.extend(["-fps_mode".into(), "vfr".into()]);
     }
-    args.extend([
-        "-c:v".into(),
-        o.codec.clone(),
-        "-crf".into(),
-        o.crf.to_string(),
-        "-pix_fmt".into(),
-        "yuv420p".into(),
-    ]);
+    args.extend(["-c:v".into(), o.codec.clone()]);
+    args.extend(quality_args(&o.codec, o.crf));
+    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
     if let Some(p) = &o.preset {
         args.extend(["-preset".into(), p.clone()]);
     }

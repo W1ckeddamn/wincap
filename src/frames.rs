@@ -34,14 +34,28 @@ pub fn fit_frame_into(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, out: &mut 
         out.extend_from_slice(&src[..need]);
         return;
     }
-    out.reserve(dw as usize * dh as usize * 4);
-    for y in 0..dh as u64 {
-        let sy = (y * sh as u64 / dh as u64) as usize;
-        for x in 0..dw as u64 {
-            let sx = (x * sw as u64 / dw as u64) as usize;
-            let i = (sy * sw as usize + sx) * 4;
-            out.extend_from_slice(&src[i..i + 4]);
+    // Столбцы источника считаются один раз на кадр, а не на каждый пиксель каждой строки.
+    let cols: Vec<usize> = (0..dw as u64)
+        .map(|x| (x * sw as u64 / dw as u64) as usize * 4)
+        .collect();
+    out.resize(dw as usize * dh as usize * 4, 0);
+    for (y, dst_row) in out.chunks_exact_mut(dw as usize * 4).enumerate() {
+        let sy = (y as u64 * sh as u64 / dh as u64) as usize;
+        let row = &src[sy * sw as usize * 4..(sy + 1) * sw as usize * 4];
+        for (dst, &c) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+            dst.copy_from_slice(&row[c..c + 4]);
         }
+    }
+}
+
+/// Как [`fit_frame_into`], но когда размер уже совпадает и в `src` ровно один кадр, буферы
+/// меняются местами вместо копирования (`src` после этого содержит прежний кадр `out`; он
+/// пригоден лишь как память под следующую публикацию).
+pub fn fit_frame_swap(src: &mut Vec<u8>, sw: u32, sh: u32, dw: u32, dh: u32, out: &mut Vec<u8>) {
+    if sw == dw && sh == dh && dw > 0 && dh > 0 && src.len() == sw as usize * sh as usize * 4 {
+        std::mem::swap(src, out);
+    } else {
+        fit_frame_into(src, sw, sh, dw, dh, out);
     }
 }
 

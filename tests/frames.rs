@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use wincap::frames::{BlackDetector, Pacer, fit_frame, fit_frame_into};
+use wincap::frames::{BlackDetector, Pacer, fit_frame, fit_frame_into, fit_frame_swap};
 
 /// Build a BGRA frame of `w x h` where every pixel is `[b, g, r, a]`.
 fn solid(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
@@ -237,4 +237,29 @@ fn fit_frame_into_reuses_the_allocation() {
         fit_frame_into(&src, 64, 64, 64, 64, &mut out);
     }
     assert_eq!(out.as_ptr(), ptr, "same-size frames must not reallocate");
+}
+
+#[test]
+fn fit_frame_swap_gives_the_same_frames_as_a_copy() {
+    let grid: Vec<u8> = (0..4 * 3 * 4).map(|i| i as u8).collect();
+    for (dw, dh) in [(4, 3), (2, 2), (6, 5)] {
+        let mut src = grid.clone();
+        let mut out = vec![9; 7];
+        fit_frame_swap(&mut src, 4, 3, dw, dh, &mut out);
+        assert_eq!(out, fit_frame(&grid, 4, 3, dw, dh), "{dw}x{dh}");
+    }
+    // A short buffer still yields the black placeholder, never a swap of garbage.
+    let mut short = vec![1u8; 8];
+    let mut out = Vec::new();
+    fit_frame_swap(&mut short, 4, 3, 4, 3, &mut out);
+    assert_eq!(out, fit_frame(&[1u8; 8], 4, 3, 4, 3));
+}
+
+#[test]
+fn fit_frame_swap_does_not_copy_when_sizes_match() {
+    let mut src = vec![3u8; 16 * 16 * 4];
+    let ptr = src.as_ptr();
+    let mut out = Vec::new();
+    fit_frame_swap(&mut src, 16, 16, 16, 16, &mut out);
+    assert_eq!(out.as_ptr(), ptr);
 }

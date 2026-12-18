@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod backend;
+mod backend_dxgi;
 mod backend_gdi;
 mod backend_wgc;
 pub mod capture;

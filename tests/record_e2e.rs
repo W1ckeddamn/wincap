@@ -1602,7 +1602,7 @@ fn spawn_record_with(title: &str, out: &Path, secs: &str, mode: &str) -> Recordi
 #[test]
 fn gdi_mode_records_the_window_at_the_wgc_size() {
     let t = tools_or_skip!();
-    let win = TestWindow::new("gdi");
+    let win = TestWindow::new("gdirec");
     let ref_file = out_path("gdi-ref");
     let (ok, _, _) = spawn_record(&win.title, &ref_file, "1").finish(Duration::from_secs(20));
     assert!(ok);
@@ -1629,6 +1629,48 @@ fn gdi_mode_survives_the_window_closing() {
     let win = TestWindow::new("gdiclose");
     let file = out_path("gdiclose");
     let mut rec = spawn_record_with(&win.title, &file, "30", "gdi");
+    rec.wait_started();
+    thread::sleep(Duration::from_millis(1500));
+    win.close();
+    let (ok, stdout, stderr) = rec.finish(Duration::from_secs(20));
+    assert!(ok, "{stdout}\n{stderr}");
+    assert!(stdout.contains("Окно закрыто"), "{stdout}");
+    assert!(probe(&t, &file).frames > 10);
+}
+
+#[test]
+fn dxgi_mode_records_the_visible_window_at_the_wgc_size() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new("dxgirec");
+    let ref_file = out_path("dxgi-ref");
+    let (ok, _, _) = spawn_record(&win.title, &ref_file, "1").finish(Duration::from_secs(20));
+    assert!(ok);
+    let reference = probe(&t, &ref_file);
+
+    let file = out_path("dxgi");
+    let (ok, stdout, stderr) =
+        spawn_record_with(&win.title, &file, "2", "dxgi").finish(Duration::from_secs(20));
+    if !ok && stderr.contains("дублирование") {
+        eprintln!("SKIPPED: Desktop Duplication unavailable here: {stderr}");
+        return;
+    }
+    assert!(ok, "{stdout}\n{stderr}");
+    let p = probe(&t, &file);
+    assert_eq!(
+        (p.width, p.height),
+        (reference.width, reference.height),
+        "{stdout}"
+    );
+    assert_eq!(p.frames, 60);
+    assert_frames_change(&t, &file, 5, 58);
+}
+
+#[test]
+fn dxgi_mode_survives_the_window_closing() {
+    let t = tools_or_skip!();
+    let win = TestWindow::new("dxgiclose");
+    let file = out_path("dxgiclose");
+    let mut rec = spawn_record_with(&win.title, &file, "30", "dxgi");
     rec.wait_started();
     thread::sleep(Duration::from_millis(1500));
     win.close();

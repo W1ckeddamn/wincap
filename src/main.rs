@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -262,7 +262,7 @@ fn main() -> ExitCode {
             split,
         } => run_record(RecordArgs {
             window,
-            output: output.unwrap_or_else(default_output),
+            output,
             duration,
             fps,
             crf,
@@ -289,13 +289,31 @@ fn timestamped_name(y: u16, mo: u16, d: u16, h: u16, mi: u16, sec: u16) -> Strin
     format!("capture-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{sec:02}.mp4")
 }
 
-fn default_output() -> PathBuf {
+fn default_output(split: bool) -> PathBuf {
     use windows::Win32::System::SystemInformation::GetLocalTime;
     // SAFETY: возвращает структуру по значению, указателей нет.
     let t = unsafe { GetLocalTime() };
-    PathBuf::from(timestamped_name(
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
-    ))
+    let base = timestamped_name(t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    unique_name(Path::new(&base), |p| {
+        p.exists() || (split && wincap::capture::segment_path(p, 1).exists())
+    })
+}
+
+/// `base`, а если такой файл уже есть (`taken`) — `base` с `-2`, `-3`… перед расширением: две
+/// записи, начатые в одну секунду, не затирают друг друга.
+fn unique_name(base: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    if !taken(base) {
+        return base.to_path_buf();
+    }
+    let stem = base.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = base.extension().map(|e| e.to_string_lossy());
+    (2u32..)
+        .map(|n| match &ext {
+            Some(e) => base.with_file_name(format!("{stem}-{n}.{e}")),
+            None => base.with_file_name(format!("{stem}-{n}")),
+        })
+        .find(|p| !taken(p))
+        .expect("бесконечный перебор")
 }
 
 /// `doctor`: по строке на проверку и итог; код выхода 1, если есть хоть один FAIL.
@@ -369,7 +387,8 @@ fn run_list(filter: &str, json: bool) -> ExitCode {
 
 struct RecordArgs {
     window: String,
-    output: PathBuf,
+    /// `None` — имя по умолчанию, выбирается после появления окна (см. `default_output`).
+    output: Option<PathBuf>,
     duration: Option<Duration>,
     fps: u32,
     crf: u32,
@@ -400,7 +419,8 @@ fn run_record(a: RecordArgs) -> ExitCode {
     }
     // До всего остального: иначе видео и звук склеились бы не в тот контейнер, что в имени.
     if a.audio
-        && let Err(e) = check_audio_container(&a.output)
+        && let Some(out) = &a.output
+        && let Err(e) = check_audio_container(out)
     {
         eprintln!("Ошибка: {e}.");
         return ExitCode::from(1);
@@ -431,9 +451,14 @@ fn run_record(a: RecordArgs) -> ExitCode {
         }
     };
 
+    // Имя по умолчанию — по времени начала записи (после ожидания окна), без затирания файлов.
+    let output = a
+        .output
+        .clone()
+        .unwrap_or_else(|| default_output(a.split.is_some()));
     let stop = Arc::new(AtomicBool::new(false));
     let handler_stop = stop.clone();
-    let second_ctrl_c = second_ctrl_c_message(&a.output, a.audio);
+    let second_ctrl_c = second_ctrl_c_message(&output, a.audio);
     let on_ctrl_c = move || {
         if handler_stop.swap(true, Ordering::SeqCst) {
             // Второй Ctrl+C: остановка зависла (например, ffmpeg не отвечает). Выходим сразу;
@@ -455,7 +480,7 @@ fn run_record(a: RecordArgs) -> ExitCode {
         target.title,
         target.pid,
         target.process,
-        a.output.display(),
+        output.display(),
         a.fps
     );
     if a.audio
@@ -475,7 +500,7 @@ fn run_record(a: RecordArgs) -> ExitCode {
         fps: a.fps,
         crf: a.crf,
         codec: a.codec,
-        output: a.output.clone(),
+        output: output.clone(),
         duration: a.duration,
         keep_alive: a.keep_alive,
         border: a.border,
@@ -503,13 +528,13 @@ fn run_record(a: RecordArgs) -> ExitCode {
                 );
                 return ExitCode::SUCCESS;
             }
-            if s.video != a.output {
+            if s.video != output {
                 // Видео не удалось переименовать в -o: это не успех, путь — настоящий.
                 println!(
                     "Записано: {} кадров, {:.1} с, но файл «{}» не создан: видео осталось в «{}»{sound}.",
                     s.frames,
                     s.seconds,
-                    a.output.display(),
+                    output.display(),
                     s.video.display()
                 );
                 return ExitCode::from(1);
@@ -518,7 +543,7 @@ fn run_record(a: RecordArgs) -> ExitCode {
                 "Готово: {} кадров, {:.1} с, файл «{}»{sound}.",
                 s.frames,
                 s.seconds,
-                a.output.display()
+                output.display()
             );
             ExitCode::SUCCESS
         }
@@ -566,7 +591,7 @@ mod tests {
     use super::{
         AudioOutcome, WindowInfo, audio_suffix, default_output, list_line, parse_crf,
         parse_duration, parse_fps, parse_scale, parse_span, second_ctrl_c_message,
-        timestamped_name,
+        timestamped_name, unique_name,
     };
     use std::path::Path;
 
@@ -662,8 +687,20 @@ mod tests {
     }
 
     #[test]
+    fn unique_name_skips_taken_names_and_keeps_the_extension() {
+        let taken: Vec<&str> = vec!["a.mp4", "a-2.mp4", "a-3.mp4"];
+        let is = |p: &Path| taken.iter().any(|t| Path::new(t) == p);
+        assert_eq!(unique_name(Path::new("a.mp4"), is), Path::new("a-4.mp4"));
+        assert_eq!(unique_name(Path::new("b.mp4"), is), Path::new("b.mp4"));
+        assert_eq!(
+            unique_name(Path::new("dir/c"), |p| p == Path::new("dir/c")),
+            Path::new("dir/c-2")
+        );
+    }
+
+    #[test]
     fn default_output_is_a_plain_mp4_name_in_the_current_folder() {
-        let p = default_output();
+        let p = default_output(false);
         let name = p.to_string_lossy();
         assert!(
             name.starts_with("capture-")

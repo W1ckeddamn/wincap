@@ -91,6 +91,17 @@ pub struct RecordOptions {
     pub split: Option<Duration>,
 }
 
+/// Пресет, который можно передать выбранному кодеку: заданный вручную — кроме случая `auto`,
+/// когда выбран кодек без пресетов x264 (`default_preset == None`): там имя могло быть
+/// написано под x264 и не подошло бы.
+fn preset_for(requested_codec: &str, chosen: &str, preset: Option<&str>) -> Option<String> {
+    let preset = preset?;
+    if requested_codec == CODEC_AUTO && default_preset(chosen).is_none() {
+        return None;
+    }
+    Some(preset.to_string())
+}
+
 /// Имя файла `index`-го куска (с 1): `видео.mp4` → `видео-001.mp4`.
 pub fn segment_path(base: &Path, index: u32) -> PathBuf {
     let stem = base.file_stem().unwrap_or_default().to_string_lossy();
@@ -451,6 +462,16 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     if opts.codec == CODEC_AUTO {
         println!("Кодек: {codec} (автовыбор).");
     }
+    // Пресет, заданный вручную, при автовыборе мог быть написан под x264; у аппаратных кодеков
+    // другие имена пресетов (nvenc: p1..p7), и ffmpeg отказался бы стартовать.
+    let preset = preset_for(&opts.codec, &codec, opts.preset.as_deref());
+    if preset.is_none() && opts.preset.is_some() {
+        eprintln!(
+            "Предупреждение: --preset {} не применён: автовыбор взял {codec}, у него другие имена \
+             пресетов. Задайте кодек явно (--codec {codec} --preset …) или --codec libx264.",
+            opts.preset.as_deref().unwrap_or_default()
+        );
+    }
     let stopped = || stop.load(Ordering::SeqCst);
     // Нельзя открыть процесс (повышенные права) — проверка просто не выполняется.
     let identity = ProcessIdentity::capture(opts.pid);
@@ -531,10 +552,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         fps: opts.fps,
         crf: opts.crf,
         codec: codec.clone(),
-        preset: opts
-            .preset
-            .clone()
-            .or_else(|| default_preset(&codec).map(String::from)),
+        preset: preset.or_else(|| default_preset(&codec).map(String::from)),
         fragmented: opts.fragment && supports_fragmented(&video_target),
         output: if opts.split.is_some() {
             segment_path(&video_target, 1)
@@ -767,6 +785,25 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
     const REAL: (u32, u32) = (800, 600);
     const TINY: (u32, u32) = (160, 28);
+
+    #[test]
+    fn manual_preset_survives_unless_auto_picked_a_hardware_codec() {
+        assert_eq!(
+            preset_for("libx264", "libx264", Some("slow")).as_deref(),
+            Some("slow")
+        );
+        assert_eq!(
+            preset_for("auto", "libx264", Some("slow")).as_deref(),
+            Some("slow")
+        );
+        // Asked for explicitly with a named codec: the user knows the names, pass it through.
+        assert_eq!(
+            preset_for("h264_nvenc", "h264_nvenc", Some("p5")).as_deref(),
+            Some("p5")
+        );
+        assert_eq!(preset_for("auto", "h264_nvenc", Some("veryfast")), None);
+        assert_eq!(preset_for("auto", "h264_nvenc", None), None);
+    }
 
     #[test]
     fn segment_names_insert_the_number_before_the_extension() {

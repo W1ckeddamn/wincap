@@ -193,6 +193,12 @@ fn probe(ffprobe: &Path, file: &Path) -> String {
         .arg(file)
         .output()
         .unwrap();
+    assert!(
+        out.status.success(),
+        "ffprobe упал на {}: {}",
+        file.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
@@ -262,37 +268,110 @@ fn mux_long_audio_is_trimmed() {
     assert!((duration(&info) - 2.0).abs() < 0.2, "{info}");
 }
 
+/// WAV: `silence` секунд тишины, затем `tone` секунд синуса (f32 stereo 48000).
+fn make_marker_wav(ffmpeg: &Path, path: &Path, silence: u32, tone: u32) {
+    let graph = format!(
+        "anullsrc=r=48000:cl=stereo,atrim=duration={silence}[s];\
+         sine=frequency=440:duration={tone}:sample_rate=48000,aformat=channel_layouts=stereo[t];\
+         [s][t]concat=n=2:v=0:a=1,aformat=sample_fmts=flt[out]"
+    );
+    run(
+        ffmpeg,
+        &[
+            "-filter_complex",
+            &graph,
+            "-map",
+            "[out]",
+            "-c:a",
+            "pcm_f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            path.to_str().unwrap(),
+        ],
+    );
+}
+
+/// Моно-сэмплы аудиодорожки файла (f32, 48000), как их отдаёт декодер, без дополнения
+/// ведущей паузы: момент первого сэмпла = `start_time` потока.
+fn decode_audio(ffmpeg: &Path, file: &Path) -> Vec<f32> {
+    let out = Command::new(ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    out.stdout
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// RMS на отрезке [from, to) секунд выхода; сэмплы вне дорожки считаются тишиной.
+fn rms(samples: &[f32], t0: f64, from: f64, to: f64) -> f64 {
+    let (mut sum, mut n) = (0.0f64, 0usize);
+    let mut t = from;
+    while t < to {
+        let i = ((t - t0) * 48000.0).round();
+        let v = if i >= 0.0 && (i as usize) < samples.len() {
+            samples[i as usize] as f64
+        } else {
+            0.0
+        };
+        sum += v * v;
+        n += 1;
+        t += 1.0 / 48000.0;
+    }
+    (sum / n as f64).sqrt()
+}
+
+const TONE: f64 = 0.02; // у синуса sine RMS около 0.088
+const SILENT: f64 = 0.005;
+
 #[test]
-fn mux_late_audio_is_delayed_and_early_audio_is_trimmed() {
+fn mux_late_audio_is_delayed_by_content() {
     let Some((ffmpeg, ffprobe)) = tools() else {
         return;
     };
-    let d = Dir::new("offset");
-    let (v, a) = (d.0.join("v.mp4"), d.0.join("a.wav"));
+    let d = Dir::new("late");
+    let (v, a, o) = (d.0.join("v.mp4"), d.0.join("a.wav"), d.0.join("late.mp4"));
     make_video(&ffmpeg, &v, 3);
-    make_wav(&ffmpeg, &a, 3);
-
-    // звук начался позже на 1 с: первая секунда тишина, длительность = видео
-    let late = d.0.join("late.mp4");
-    mux(&ffmpeg, &v, &a, 1.0, &late).unwrap();
-    let info = probe(&ffprobe, &late);
+    make_wav(&ffmpeg, &a, 3); // тон с t=0
+    // звук начался позже на 1 с
+    mux(&ffmpeg, &v, &a, 1.0, &o).unwrap();
+    let info = probe(&ffprobe, &o);
     check_streams(&info);
     assert!((duration(&info) - 3.0).abs() < 0.2, "{info}");
-    // звук реально сдвинут: аудиопоток начинается примерно на 1 с позже видео
-    let start = audio_start(&info);
-    assert!(
-        (start - 1.0).abs() < 0.1,
-        "start_time звука {start}: {info}"
-    );
+    let t0 = audio_start(&info);
+    assert!((t0 - 1.0).abs() < 0.1, "start_time звука {t0}: {info}");
+    let s = decode_audio(&ffmpeg, &o);
+    let head = rms(&s, t0, 0.0, 0.75);
+    let tail = rms(&s, t0, 1.3, 2.7);
+    assert!(head < SILENT, "первые 0.75 с должны быть тишиной: {head}");
+    assert!(tail > TONE, "после смещения должен быть тон: {tail}");
+}
 
-    // звук начался раньше на 1 с: он сразу слышен, длительность = видео
-    let early = d.0.join("early.mp4");
-    mux(&ffmpeg, &v, &a, -1.0, &early).unwrap();
-    let info = probe(&ffprobe, &early);
+#[test]
+fn mux_early_audio_is_trimmed_by_content() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let d = Dir::new("early");
+    let (v, a, o) = (d.0.join("v.mp4"), d.0.join("a.wav"), d.0.join("early.mp4"));
+    make_video(&ffmpeg, &v, 3);
+    make_marker_wav(&ffmpeg, &a, 1, 2); // 1 с тишины, потом 2 с тона
+    // звук начался раньше на 1 с: тишина должна быть срезана, тон слышен с t=0
+    mux(&ffmpeg, &v, &a, -1.0, &o).unwrap();
+    let info = probe(&ffprobe, &o);
     check_streams(&info);
     assert!((duration(&info) - 3.0).abs() < 0.2, "{info}");
-    let start = audio_start(&info);
-    assert!(start.abs() < 0.1, "start_time звука {start}: {info}");
+    let t0 = audio_start(&info);
+    assert!(t0.abs() < 0.1, "start_time звука {t0}: {info}");
+    let s = decode_audio(&ffmpeg, &o);
+    let head = rms(&s, t0, 0.0, 0.5);
+    assert!(head > TONE, "тон должен звучать с самого начала: {head}");
 }
 
 #[test]

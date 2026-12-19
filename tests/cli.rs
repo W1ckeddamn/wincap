@@ -348,16 +348,6 @@ fn doctor_json_reports_failures_and_keeps_the_exit_code() {
 }
 
 #[test]
-fn split_cannot_be_combined_with_audio_yet() {
-    let out = wincap()
-        .args(["record", "x", "--audio", "--split", "30m"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("--split"), "{}", stderr(&out));
-}
-
-#[test]
 fn split_below_the_minimum_is_rejected_by_the_parser() {
     let out = wincap()
         .args(["record", "x", "--split", "2s"])

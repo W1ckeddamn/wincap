@@ -2077,6 +2077,73 @@ fn split_works_with_vfr_and_each_piece_keeps_its_own_length() {
     let _ = std::fs::remove_dir_all(files[0].parent().unwrap());
 }
 
+/// `--split` with `--audio`: one sound for the whole recording, each file gets its own part of
+/// it. The tone starts 1 s into the second file, so it must be silent in the first one and begin
+/// about 1 s into the second.
+#[test]
+fn split_with_audio_gives_each_file_its_own_slice_of_the_sound() {
+    let t = tools_or_skip!();
+    let _lock = audio_lock();
+    let win = TestWindow::new("splitaudio");
+    let dir = std::env::temp_dir().join(format!("wincap-splitaudio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = dir.join("с тоном.mp4");
+    drop(tone_or_skip!());
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wincap"));
+    cmd.args(["record", &win.title, "--audio", "-d", "8", "--split", "5s"])
+        .arg("-o")
+        .arg(&base);
+    let mut rec = spawn(cmd);
+    rec.wait_started();
+    thread::sleep(Duration::from_millis(6000));
+    let tone = tone_or_skip!();
+    let (code, stdout, stderr) = rec.finish_code(Duration::from_secs(40));
+    drop(tone);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    if audio_unavailable(&stderr) {
+        eprintln!("SKIP (sound part): process audio capture is not available here");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["с тоном-001.mp4", "с тоном-002.mp4"], "{stdout}");
+    assert!(stdout.contains("со звуком"), "{stdout}");
+    let (one, two) = (dir.join(&names[0]), dir.join(&names[1]));
+    let (v1, v2) = (probe(&t, &one), probe(&t, &two));
+    assert_near(v1.duration, 5.0, 0.4, "first piece");
+    assert_near(v2.duration, 3.0, 0.5, "second piece");
+
+    let a1 = probe_audio(&t, &one).expect("audio in the first file");
+    assert_near(
+        a1.start + a1.duration,
+        v1.duration,
+        0.2,
+        "audio 1 ends with video 1",
+    );
+    let (_, peak1) = sound_onset_and_peak(&t, &one, a1.start);
+    assert!(peak1 < -60.0, "no tone yet in the first file: {peak1} dB");
+
+    let a2 = probe_audio(&t, &two).expect("audio in the second file");
+    assert_near(
+        a2.start + a2.duration,
+        v2.duration,
+        0.2,
+        "audio 2 ends with video 2",
+    );
+    let (onset, peak2) = sound_onset_and_peak(&t, &two, a2.start);
+    eprintln!("second file: tone onset {onset:.3} s, peak {peak2} dB");
+    assert!(peak2 > -40.0, "the tone is in the second file: {peak2} dB");
+    assert_near(onset, 1.0, 0.5, "tone starts 1 s into the second file");
+    assert_decodes_cleanly(&t, &one);
+    assert_decodes_cleanly(&t, &two);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Measures how far the number of recorded audio samples drifts from wall-clock time while a
 /// tone plays. Not a regression test: it takes `WINCAP_DRIFT_SECS` seconds (default 120) and
 /// asserts nothing but "roughly sane". Run it with

@@ -138,8 +138,6 @@ pub enum CaptureError {
     NoFrames,
     /// Ошибка Windows Graphics Capture.
     Capture(String),
-    /// Несовместимые параметры (например, `--split` вместе с `--audio`).
-    InvalidOptions(&'static str),
     /// Ошибка кодирования; `output` нужен для подсказки.
     Encode { err: EncodeError, output: PathBuf },
 }
@@ -159,7 +157,6 @@ impl fmt::Display for CaptureError {
                 "захват не отдал ни одного кадра (окно нулевого размера или не рисуется)"
             ),
             Self::Capture(e) => write!(f, "ошибка захвата окна: {e}"),
-            Self::InvalidOptions(why) => write!(f, "{why}"),
             Self::Encode { err, output } => {
                 write!(f, "{err}")?;
                 if matches!(
@@ -453,11 +450,6 @@ fn start_source(opts: &RecordOptions, shared: &Arc<Shared>) -> Result<Box<dyn So
 
 /// Записывает окно `opts.hwnd` в `opts.output` до `stop`, `duration` или закрытия окна.
 pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummary, CaptureError> {
-    if opts.split.is_some() && opts.audio {
-        return Err(CaptureError::InvalidOptions(
-            "--split пока нельзя сочетать с --audio: звук пишется одним файлом",
-        ));
-    }
     let ffmpeg = find_ffmpeg().map_err(|err| CaptureError::Encode {
         err,
         output: opts.output.clone(),
@@ -554,6 +546,8 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
         thread::sleep(Duration::from_millis(20));
     };
 
+    // Временные куски `--split` с `--audio` (звук склеивается с каждым после остановки).
+    let split_base = video_target.clone();
     let enc_opts = EncodeOptions {
         width,
         height,
@@ -577,7 +571,7 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     let mut encoder = Encoder::start(&ffmpeg, &enc_opts).map_err(encode_err)?;
     // `--split`: файлы записи по порядку; кадры текущего куска и время его начала.
     let mut segments: Vec<PathBuf> = if opts.split.is_some() {
-        vec![enc_opts.output.clone()]
+        vec![segment_path(&opts.output, 1)]
     } else {
         Vec::new()
     };
@@ -585,6 +579,9 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     let mut seg_started = Instant::now();
     if let Some(a) = audio.as_mut() {
         a.video_started();
+        if opts.split.is_some() {
+            a.add_segment(enc_opts.output.clone(), segment_path(&opts.output, 1));
+        }
     }
     let (out_w, out_h) = scaled_output_size(width, height, opts.scale);
     println!("Запись началась: {out_w}x{out_h}. Остановка — Ctrl+C.");
@@ -652,6 +649,11 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
             for _ in 0..due {
                 // С `--vfr` неизменившийся кадр не пишется (первый пишется всегда).
                 if !opts.vfr || dirty || seg_frames == 0 {
+                    if seg_frames == 0
+                        && let Some(a) = audio.as_mut()
+                    {
+                        a.segment_first_frame(Instant::now());
+                    }
                     if let Err(err) = encoder.write_frame(&frame) {
                         // ffmpeg, скорее всего, умер: его код выхода объясняет больше, чем труба.
                         let err = match encoder.finish() {
@@ -694,12 +696,16 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
             {
                 return Err(encode_err(err));
             }
-            let next_path = segment_path(&opts.output, segments.len() as u32 + 1);
+            let number = segments.len() as u32 + 1;
+            let next_path = segment_path(&opts.output, number);
             let next_opts = EncodeOptions {
-                output: next_path.clone(),
+                output: segment_path(&split_base, number),
                 ..enc_opts.clone()
             };
             let next = Encoder::start(&ffmpeg, &next_opts).map_err(encode_err)?;
+            if let Some(a) = audio.as_mut() {
+                a.add_segment(next_opts.output.clone(), next_path.clone());
+            }
             std::mem::replace(&mut encoder, next)
                 .finish()
                 .map_err(encode_err)?;
@@ -746,14 +752,20 @@ pub fn record(opts: RecordOptions, stop: Arc<AtomicBool>) -> Result<RecordSummar
     drop(keep_alive);
     trace("защита снята, останавливаю звук");
     // Видео дописано: остановить звук, склеить или применить правила сбоя.
-    let (audio, video) = match audio {
+    let (audio, video, segments) = match audio {
         Some(a) => {
             let f = a.finish(started, |video, wav, offset, out| {
                 mux(&ffmpeg, video, wav, offset, out)
             });
-            (f.outcome, f.video)
+            // С `--split` настоящие места файлов знает склейка (временное видео могло остаться).
+            let segments = if opts.split.is_some() {
+                f.segments
+            } else {
+                segments
+            };
+            (f.outcome, f.video, segments)
         }
-        None => (AudioOutcome::Off, opts.output.clone()),
+        None => (AudioOutcome::Off, opts.output.clone(), segments),
     };
 
     trace("звук обработан, готово");
@@ -811,31 +823,6 @@ mod tests {
         );
         assert_eq!(preset_for("auto", "h264_nvenc", Some("veryfast")), None);
         assert_eq!(preset_for("auto", "h264_nvenc", None), None);
-    }
-
-    #[test]
-    fn split_with_audio_is_refused_by_the_library_too() {
-        let opts = RecordOptions {
-            hwnd: 0,
-            fps: 30,
-            crf: 20,
-            codec: "libx264".into(),
-            output: PathBuf::from("x.mp4"),
-            duration: None,
-            keep_alive: false,
-            border: false,
-            audio: true,
-            pid: 0,
-            backend: Default::default(),
-            vfr: false,
-            preset: None,
-            fragment: true,
-            scale: 1.0,
-            cursor: true,
-            split: Some(Duration::from_secs(60)),
-        };
-        let err = record(opts, Arc::new(AtomicBool::new(false))).unwrap_err();
-        assert!(matches!(err, CaptureError::InvalidOptions(_)), "{err}");
     }
 
     #[test]

@@ -55,6 +55,15 @@ pub struct AudioFinish {
     pub outcome: AudioOutcome,
     /// `-o`, если всё на месте; временное видео, если переименовать его не удалось.
     pub video: PathBuf,
+    /// С `--split`: итоговые файлы кусков по порядку (где каждый лежит на самом деле); иначе пусто.
+    pub segments: Vec<PathBuf>,
+}
+
+/// Кусок записи с `--split` и `--audio`: временное видео, итоговое имя и момент первого кадра.
+struct SplitSegment {
+    tmp: PathBuf,
+    out: PathBuf,
+    first_frame: Option<Instant>,
 }
 
 /// Куда писать видео и (с `--audio`) временный WAV. Без `--audio` видео идёт прямо в `-o`.
@@ -195,6 +204,9 @@ pub(crate) struct AudioSession {
     done: bool,
     /// Перенос временного видео в `-o` (шов для тестов).
     place: fn(&Path, &Path) -> io::Result<()>,
+    /// С `--split`: куски по порядку (звук один на всю запись, режется при склейке). Пусто без
+    /// `--split`: тогда видео одно, `video_tmp`.
+    splits: Vec<SplitSegment>,
 }
 
 impl AudioSession {
@@ -208,6 +220,24 @@ impl AudioSession {
             video_started: false,
             done: false,
             place: replace_file,
+            splits: Vec::new(),
+        }
+    }
+
+    /// `--split`: `Encoder` начал очередной кусок, временное видео `tmp` станет файлом `out`.
+    pub(crate) fn add_segment(&mut self, tmp: PathBuf, out: PathBuf) {
+        self.splits.push(SplitSegment {
+            tmp,
+            out,
+            first_frame: None,
+        });
+    }
+
+    /// В последний кусок записан первый кадр (в `at` его нулевое время); без `--split` не
+    /// делает ничего.
+    pub(crate) fn segment_first_frame(&mut self, at: Instant) {
+        if let Some(s) = self.splits.last_mut() {
+            s.first_frame.get_or_insert(at);
         }
     }
 
@@ -296,10 +326,17 @@ impl AudioSession {
     pub(crate) fn finish(
         mut self,
         video_first_frame: Instant,
-        mux: impl FnOnce(&Path, &Path, f64, &Path) -> Result<(), MuxError>,
+        mut mux: impl FnMut(&Path, &Path, f64, &Path) -> Result<(), MuxError>,
     ) -> AudioFinish {
         self.done = true;
-        let done = |outcome, video| AudioFinish { outcome, video };
+        if !self.splits.is_empty() {
+            return self.finish_split(&mut mux);
+        }
+        let done = |outcome, video| AudioFinish {
+            outcome,
+            video,
+            segments: Vec::new(),
+        };
         match self.stop_audio() {
             Stopped::NotRecorded => {
                 // Сбой старта уже объяснён одной строкой.
@@ -382,10 +419,138 @@ impl AudioSession {
         }
     }
 
+    /// Временное видео куска становится его итоговым файлом; возвращает, где оно в итоге лежит.
+    fn place_segment(&self, s: &SplitSegment) -> PathBuf {
+        match (self.place)(&s.tmp, &s.out) {
+            Ok(()) => s.out.clone(),
+            Err(e) => {
+                eprintln!(
+                    "Ошибка: не удалось переименовать «{}» в «{}»: {e}. Видео осталось в «{}».",
+                    s.tmp.display(),
+                    s.out.display(),
+                    s.tmp.display()
+                );
+                s.tmp.clone()
+            }
+        }
+    }
+
+    /// Куски с кадрами: пустые или несозданные временные файлы выбрасываются.
+    fn usable_segments(&mut self) -> Vec<SplitSegment> {
+        let (usable, empty): (Vec<_>, Vec<_>) = std::mem::take(&mut self.splits)
+            .into_iter()
+            .partition(|s| fs::metadata(&s.tmp).is_ok_and(|m| m.is_file() && m.len() > 0));
+        for s in &empty {
+            remove_if_exists(&s.tmp);
+        }
+        usable
+    }
+
+    /// [`finish`](Self::finish) для `--split`: один WAV на всю запись, каждый кусок склеивается
+    /// со своим отрезком звука (смещение считается от первого кадра куска; `-ss` отрезает звук,
+    /// записанный до него). Сбой одного куска не трогает остальные: его видео без звука
+    /// становится итоговым файлом, а весь звук остаётся рядом как `<выход>.wav`.
+    fn finish_split(
+        &mut self,
+        mux: &mut impl FnMut(&Path, &Path, f64, &Path) -> Result<(), MuxError>,
+    ) -> AudioFinish {
+        let stopped = self.stop_audio();
+        let splits = self.usable_segments();
+        let done = |outcome, segments: Vec<PathBuf>| AudioFinish {
+            outcome,
+            video: segments.first().cloned().unwrap_or_default(),
+            segments,
+        };
+        let place_all = |this: &Self| -> Vec<PathBuf> {
+            splits.iter().map(|s| this.place_segment(s)).collect()
+        };
+        match stopped {
+            Stopped::NotRecorded => done(AudioOutcome::Failed, place_all(self)),
+            Stopped::Unusable(e) => {
+                let segments = place_all(self);
+                eprintln!(
+                    "Предупреждение: {e}; звук не склеен. Файл звука мог остаться недописанным:                      «{}».",
+                    self.wav_tmp.display()
+                );
+                done(AudioOutcome::NotMuxed, segments)
+            }
+            Stopped::Broken(e) => {
+                let segments = place_all(self);
+                let kept = self.keep_wav();
+                eprintln!(
+                    "Предупреждение: {e}. Видео без звука, записанный звук (возможно, неполный) —                      «{}».",
+                    kept.display()
+                );
+                done(AudioOutcome::NotMuxed, segments)
+            }
+            Stopped::Done(s) => {
+                if let Some(e) = &s.read_error {
+                    eprintln!(
+                        "Предупреждение: звук прервался: {e}; склеивается звук до этого момента."
+                    );
+                }
+                let Some(first) = s.first_block_at else {
+                    remove_if_exists(&self.wav_tmp);
+                    let segments = place_all(self);
+                    println!(
+                        "Звука не было: приложение не отдало ни одного блока звука, видео без \
+                         звуковой дорожки."
+                    );
+                    return done(AudioOutcome::NoSound, segments);
+                };
+                println!("Склеиваю видео и звук (файлов: {})…", splits.len());
+                let mut segments = Vec::new();
+                let mut failed = 0;
+                for seg in &splits {
+                    let offset =
+                        finite_offset(compute_offset(seg.first_frame.unwrap_or(first), first));
+                    match mux(&seg.tmp, &self.wav_tmp, offset, &seg.out) {
+                        Ok(()) => {
+                            remove_if_exists(&seg.tmp);
+                            segments.push(seg.out.clone());
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            // ffmpeg мог недописать или затереть файл: видео заменяет его.
+                            segments.push(self.place_segment(seg));
+                            eprintln!(
+                                "Предупреждение: «{}»: {e}. Этот файл остался без звука.",
+                                seg.out.display()
+                            );
+                        }
+                    }
+                }
+                if failed > 0 {
+                    let kept = self.keep_wav();
+                    eprintln!("Звук всей записи сохранён отдельно: «{}».", kept.display());
+                    return done(AudioOutcome::NotMuxed, segments);
+                }
+                remove_if_exists(&self.wav_tmp);
+                if s.nonzero {
+                    println!("Звук записан и склеен с видео.");
+                    done(AudioOutcome::Muxed, segments)
+                } else {
+                    println!(
+                        "Звук записан, но приложение ничего не воспроизводило (дорожка беззвучная)."
+                    );
+                    done(AudioOutcome::Silent, segments)
+                }
+            }
+        }
+    }
+
     /// Выход из `record` с ошибкой или паникой: без склейки, но видео с кадрами становится
     /// `-o`, записанный звук остаётся рядом, временных файлов не остаётся.
     fn abort(&mut self) {
         let stopped = self.stop_audio();
+        if !self.splits.is_empty() {
+            let splits = self.usable_segments();
+            for seg in &splits {
+                let _ = self.place_segment(seg);
+            }
+            self.settle_audio_after_abort(stopped, !splits.is_empty());
+            return;
+        }
         let has_video = self.video_started
             && fs::metadata(&self.video_tmp).is_ok_and(|m| m.is_file() && m.len() > 0);
         if self.video_started && !has_video {
@@ -394,6 +559,11 @@ impl AudioSession {
         if has_video {
             let _ = self.place_video();
         }
+        self.settle_audio_after_abort(stopped, has_video);
+    }
+
+    /// Что делать со звуком при выходе с ошибкой: записанный звук остаётся рядом с видео.
+    fn settle_audio_after_abort(&self, stopped: Stopped, has_video: bool) {
         match stopped {
             Stopped::NotRecorded => {}
             Stopped::Unusable(e) => eprintln!(
@@ -791,6 +961,114 @@ mod tests {
             names(&dir),
             ["out file.mp4.video.tmp.mp4", "out file.mp4.wav"]
         );
+    }
+
+    /// A split session: two segments whose temp videos are already written by "the encoder".
+    /// The first frame of segment 2 is `gap` after the first frame of segment 1.
+    fn split_session(dir: &Dir, gap: Duration) -> (AudioSession, Instant, [PathBuf; 2]) {
+        let out = dir.0.join("out file.mp4");
+        let (video, wav) = plan_outputs(&out, true);
+        let mut s = AudioSession::new(&out, video.clone(), wav.unwrap());
+        let drained = start_fake(&mut s, vec![vec![0.5; 960]], Duration::from_millis(5));
+        s.video_started();
+        let finals = [
+            dir.0.join("out file-001.mp4"),
+            dir.0.join("out file-002.mp4"),
+        ];
+        let t0 = Instant::now();
+        for (i, fin) in finals.iter().enumerate() {
+            let tmp = dir
+                .0
+                .join(format!("out file.mp4.video.tmp-00{}.mp4", i + 1));
+            fs::write(&tmp, format!("VIDEO{}", i + 1)).unwrap();
+            s.add_segment(tmp, fin.clone());
+            s.segment_first_frame(t0 + gap * i as u32);
+        }
+        wait_drained(&drained);
+        (s, t0, finals)
+    }
+
+    #[test]
+    fn split_muxes_every_segment_with_its_own_offset() {
+        let dir = Dir::new("splitmux");
+        let (s, _t0, finals) = split_session(&dir, Duration::from_secs(5));
+        let offsets = std::cell::RefCell::new(Vec::new());
+        let f = s.finish(Instant::now(), |v, a, off, o| {
+            assert!(a.ends_with("out file.mp4.audio.tmp.wav"), "one WAV for all");
+            offsets.borrow_mut().push(off);
+            fs::write(o, fs::read(v).unwrap()).unwrap();
+            Ok(())
+        });
+        assert_eq!(f.outcome, AudioOutcome::Muxed);
+        assert_eq!(f.segments, finals);
+        assert_eq!(f.video, finals[0]);
+        let offsets = offsets.into_inner();
+        // The audio began about when segment 1 did and 5 s before segment 2: cut that much.
+        assert!(offsets[0].abs() < 1.0, "{offsets:?}");
+        assert!(
+            (offsets[1] - offsets[0] + 5.0).abs() < 0.05,
+            "segment 2 starts 5 s later in the audio: {offsets:?}"
+        );
+        assert_eq!(fs::read(&finals[1]).unwrap(), b"VIDEO2");
+        assert_eq!(names(&dir), ["out file-001.mp4", "out file-002.mp4"]);
+    }
+
+    #[test]
+    fn split_mux_failure_keeps_that_video_and_the_whole_sound() {
+        let dir = Dir::new("splitfail");
+        let (s, _t0, finals) = split_session(&dir, Duration::from_secs(5));
+        let calls = Cell::new(0);
+        let f = s.finish(Instant::now(), |v, _, _, o| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                fs::write(o, b"PARTIAL").unwrap();
+                return Err(MuxError::Failed(1));
+            }
+            fs::write(o, fs::read(v).unwrap()).unwrap();
+            Ok(())
+        });
+        assert_eq!(calls.get(), 2, "the other segments are still muxed");
+        assert_eq!(f.outcome, AudioOutcome::NotMuxed);
+        assert_eq!(f.segments, finals);
+        assert_eq!(fs::read(&finals[0]).unwrap(), b"VIDEO1");
+        assert_eq!(
+            fs::read(&finals[1]).unwrap(),
+            b"VIDEO2",
+            "video replaces partial"
+        );
+        assert_eq!(
+            names(&dir),
+            ["out file-001.mp4", "out file-002.mp4", "out file.mp4.wav"]
+        );
+    }
+
+    #[test]
+    fn dropping_a_split_session_keeps_every_segment_and_the_sound() {
+        let dir = Dir::new("splitdrop");
+        let (s, _t0, _finals) = split_session(&dir, Duration::from_secs(5));
+        drop(s);
+        assert_eq!(
+            names(&dir),
+            ["out file-001.mp4", "out file-002.mp4", "out file.mp4.wav"]
+        );
+    }
+
+    #[test]
+    fn split_without_a_started_recorder_just_places_the_segments() {
+        let dir = Dir::new("splitnosound");
+        let out = dir.0.join("out file.mp4");
+        let (video, wav) = plan_outputs(&out, true);
+        let mut s = AudioSession::new(&out, video, wav.unwrap());
+        assert!(!s.start_with(|_| Err(AudioError::Start("нет".into()))));
+        let fin = dir.0.join("out file-001.mp4");
+        let tmp = dir.0.join("t.tmp.mp4");
+        fs::write(&tmp, b"V").unwrap();
+        s.add_segment(tmp, fin.clone());
+        s.segment_first_frame(Instant::now());
+        let f = s.finish(Instant::now(), |_, _, _, _| panic!("no mux"));
+        assert_eq!(f.outcome, AudioOutcome::Failed);
+        assert_eq!(f.segments, [fin]);
+        assert_eq!(names(&dir), ["out file-001.mp4"]);
     }
 
     #[test]

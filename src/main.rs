@@ -98,7 +98,8 @@ enum Cmd {
         #[arg(long)]
         no_cursor: bool,
         /// Резать запись на файлы по столько времени: 30m, 1h, 1h30m, 90s или число секунд
-        /// (не меньше 5 с). Файлы получат номера: видео-001.mp4, видео-002.mp4. Пока без --audio
+        /// (не меньше 5 с). Файлы получат номера: видео-001.mp4, видео-002.mp4. С --audio звук режется по кускам
+        /// при склейке в конце записи.
         #[arg(long, value_name = "ВРЕМЯ", value_parser = parse_span)]
         split: Option<Duration>,
     },
@@ -410,13 +411,6 @@ struct RecordArgs {
 /// записи); 1 при любой ошибке и когда файл не записан (в том числе Ctrl+C до первого кадра).
 /// Повторный Ctrl+C во время остановки завершает процесс сразу с кодом 130.
 fn run_record(a: RecordArgs) -> ExitCode {
-    if a.split.is_some() && a.audio {
-        eprintln!(
-            "Ошибка: --split пока нельзя сочетать с --audio: звук пишется одним файлом и \
-             склеивается с видео целиком."
-        );
-        return ExitCode::from(1);
-    }
     // До всего остального: иначе видео и звук склеились бы не в тот контейнер, что в имени.
     if a.audio
         && let Some(out) = &a.output
@@ -458,7 +452,7 @@ fn run_record(a: RecordArgs) -> ExitCode {
         .unwrap_or_else(|| default_output(a.split.is_some()));
     let stop = Arc::new(AtomicBool::new(false));
     let handler_stop = stop.clone();
-    let second_ctrl_c = second_ctrl_c_message(&output, a.audio);
+    let second_ctrl_c = second_ctrl_c_message(&output, a.audio, a.split.is_some());
     let on_ctrl_c = move || {
         if handler_stop.swap(true, Ordering::SeqCst) {
             // Второй Ctrl+C: остановка зависла (например, ffmpeg не отвечает). Выходим сразу;
@@ -571,9 +565,17 @@ fn audio_suffix(audio: AudioOutcome) -> &'static str {
 }
 
 /// Сообщение при повторном Ctrl+C; с --audio называет временные файлы, которые останутся.
-fn second_ctrl_c_message(output: &std::path::Path, audio: bool) -> String {
+fn second_ctrl_c_message(output: &std::path::Path, audio: bool, split: bool) -> String {
     let mut m = String::from("Повторный Ctrl+C — выхожу немедленно, не дожидаясь ffmpeg.");
-    if audio {
+    if audio && split {
+        let (video, wav) = temp_paths(output);
+        m.push_str(&format!(
+            " Временные файлы остаются: «{}» и остальные куски с тем же началом имени, «{}»; \
+             склеенные куски ffmpeg может дописать в фоне.",
+            wincap::capture::segment_path(&video, 1).display(),
+            wav.display()
+        ));
+    } else if audio {
         let (video, wav) = temp_paths(output);
         m.push_str(&format!(
             " Временные файлы остаются: «{}» и «{}»; если склейка уже шла, ffmpeg может \
@@ -728,12 +730,12 @@ mod tests {
     #[test]
     fn second_ctrl_c_names_temp_files_only_with_audio() {
         let out = Path::new(r"C:\з п\out.mp4");
-        let plain = second_ctrl_c_message(out, false);
+        let plain = second_ctrl_c_message(out, false, false);
         assert_eq!(
             plain,
             "Повторный Ctrl+C — выхожу немедленно, не дожидаясь ffmpeg."
         );
-        let audio = second_ctrl_c_message(out, true);
+        let audio = second_ctrl_c_message(out, true, false);
         assert!(audio.contains(r"«C:\з п\out.mp4.video.tmp.mp4»"), "{audio}");
         assert!(audio.contains(r"«C:\з п\out.mp4.audio.tmp.wav»"), "{audio}");
     }

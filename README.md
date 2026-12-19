@@ -1,199 +1,242 @@
 # wincap
 
-Консольная утилита для Windows, которая записывает видео **одного окна** (а не всего экрана) в MP4 и не даёт этому окну остаться свёрнутым: свёрнутое окно Windows перестаёт рисовать, и запись замирает на одном кадре. По умолчанию пишется только картинка; звук приложения окна добавляется флагом `--audio` (нужна Windows 11).
+**English** · [Русский](README.ru.md)
 
-Кадры берутся через Windows Graphics Capture (WGC), поэтому нужна Windows 10 1903 или новее (целевая система: Windows 11). Без `--audio` `wincap` работает и на Windows 10 1903+; запись звука требует Windows 11. Кодирует внешний `ffmpeg`, его нужно установить отдельно.
+Record **a single window** (not the whole screen) to MP4 from the command line, and keep that window from being minimized mid-recording.
 
-## Установка
+A minimized window stops rendering on Windows, so a plain window capture freezes on one frame. `wincap` puts the window back the instant it is minimized, hides the yellow capture border, can record the application's own sound, and survives crashes thanks to fragmented MP4.
 
-Нужны [`ffmpeg`](https://ffmpeg.org/) и собранный `wincap.exe`.
+[![CI](https://github.com/W1ckeddamn/wincap/actions/workflows/ci.yml/badge.svg)](https://github.com/W1ckeddamn/wincap/actions/workflows/ci.yml)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-### Сборка
-
+```powershell
+wincap record chrome -d 10 -o test.mp4
 ```
+
+> **Note:** the program's own messages (progress lines, warnings, errors, `--help`) are in Russian. This README documents the behavior in English.
+
+## Contents
+
+- [Features](#features)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Commands](#commands)
+  - [`list`](#list)
+  - [`record`](#record)
+  - [`doctor`](#doctor)
+- [Capture modes](#capture-modes)
+- [Anti-minimize protection](#anti-minimize-protection)
+- [Audio (`--audio`)](#audio---audio)
+- [Variable frame rate](#variable-frame-rate---vfr)
+- [Splitting long recordings](#splitting-long-recordings---split)
+- [When the window closes or resizes](#when-the-window-closes-or-resizes)
+- [How it works](#how-it-works)
+- [Limitations](#limitations)
+- [License](#license)
+
+## Features
+
+- Records one window by PID, title fragment, or process name.
+- **Anti-minimize**: a minimized window is restored without activation (no focus steal), so the recording never freezes. `Ctrl+Alt+P` pauses the protection.
+- Three capture backends: `wgc` (default), `gdi`, `dxgi`.
+- Application audio via WASAPI process loopback (`--audio`, Windows 11).
+- Mouse cursor in the recording, on by default (`--no-cursor` to remove).
+- Hardware encoder auto-pick (`--codec auto`: NVENC, QuickSync, AMF).
+- `--vfr` for tiny files of static windows, `--scale` to shrink, `--split` for long sessions.
+- Crash-safe fragmented MP4 by default.
+- `--wait` for windows that do not exist yet, timestamped default file names, JSON output for scripts.
+- `wincap doctor` diagnoses ffmpeg, capture, codec, and audio support.
+
+## Requirements
+
+- Windows 10 1903 or newer (Windows 11 is the target). `--audio` needs Windows 11 or Windows Server 2022, build 20348+. Hiding the capture border needs Windows 11.
+- [`ffmpeg`](https://ffmpeg.org/) installed separately (5.1+ for `--vfr`).
+- Rust (edition 2024, `rust-version` 1.95) to build from source.
+
+## Install
+
+```powershell
+git clone https://github.com/W1ckeddamn/wincap.git
+cd wincap
 cargo build --release
 ```
 
-Исполняемый файл: `target\release\wincap.exe`.
+The binary is `target\release\wincap.exe`. The [procear](https://github.com/W1ckeddamn/procear) dependency (audio capture) is fetched from git at a pinned revision, so the first build needs access to github.com.
 
-Зависимость [procear](https://github.com/W1ckeddamn/procear) (запись звука для `--audio`) подтягивается из git по зафиксированной ревизии (`rev` в `Cargo.toml`), отдельно клонировать её не нужно: достаточно клонировать `wincap` и выполнить `cargo build --release`. Нужен доступ к github.com при первой сборке.
+### Where `wincap` looks for ffmpeg
 
-### Где `wincap` ищет ffmpeg
+1. The `WINCAP_FFMPEG` environment variable (full path to `ffmpeg.exe`). If it is set but the file does not exist, that is an error and nothing else is tried.
+2. The directory containing `wincap.exe`.
+3. The directories in `PATH`.
 
-1. Переменная окружения `WINCAP_FFMPEG` (полный путь к `ffmpeg.exe`). Если она задана, но файла по этому пути нет, это ошибка: остальные места не проверяются.
-2. Каталог, в котором лежит `wincap.exe` (файл `ffmpeg.exe`).
-3. Каталоги из `PATH`.
+If ffmpeg is not found, `record` fails immediately with a hint. `wincap doctor` shows which one is used.
 
-Если `ffmpeg` не найден, `record` сразу завершается с ошибкой и подсказкой. Какой ffmpeg будет взят, показывает `wincap doctor`.
+## Quick start
 
-## Команды
+```powershell
+# what can I record?
+wincap list
 
-### `list [фильтр] [--json]`
-
-Показывает видимые окна верхнего уровня с непустым заголовком: PID, имя процесса, размер, заголовок. Размер — в физических пикселях, видимые границы окна (столько же пикселей будет в записи, с точностью до обрезки до чётных). Свёрнутые окна помечаются `[свёрнуто]`, для них показан размер, с которым окно вернётся: обычный размер окна (он может быть на несколько пикселей больше записи из-за невидимых рамок окна) или, если окно было развёрнуто на весь экран перед сворачиванием, рабочая область его монитора. Если имя процесса узнать не удалось, оно пропускается. Необязательный `фильтр` — подстрока заголовка или имени процесса, регистр не важен. Если ничего не найдено, выводится «Ничего не найдено.». Если читатель вывода закрылся раньше времени (например, `wincap list | more` закрыт), `list` молча завершается с кодом 0.
-
-У приложений из Microsoft Store (UWP: «Параметры», «Калькулятор» и т. п.) окно принадлежит процессу `ApplicationFrameHost.exe`, и `list` показывает его PID. Записывать такое окно по этому PID можно, но звук приложения идёт от другого процесса (например, `CalculatorApp.exe`, его PID видно в диспетчере задач). `--audio` берёт PID найденного окна и указать другой PID не позволяет, поэтому звука приложения в записи не будет (при старте с `--audio` печатается предупреждение); звук такого приложения записывайте отдельно procear по PID самого приложения.
-
-С `--json` вместо текста выводится одна строка JSON: массив объектов `{"hwnd", "pid", "process", "title", "width", "height", "minimized"}`; если ничего не найдено, это `[]` (без фразы «Ничего не найдено.»). Удобно для скриптов: `wincap list --json chrome`.
-
-```
-wincap list chrome
-```
-
-### `record <окно> [флаги]`
-
-`<окно>` — PID, часть заголовка или имя процесса. Число, совпавшее с PID какого-либо окна, трактуется как PID; иначе ищется подстрока в заголовке или имени процесса (регистр не важен). Если подходит несколько окон, выбирается окно с наибольшей площадью; точный список видно в `wincap list`.
-
-| Флаг | Что делает |
-|---|---|
-| `-o`, `--output <файл>` | Выходной файл. По умолчанию `capture-ГГГГММДД-ЧЧММСС.mp4` (местное время) в текущей папке, так что новая запись не затирает прежнюю; имя берётся после появления окна (с `--wait` — по времени начала записи), а если такой файл уже есть (две записи в одну секунду), добавляется `-2`, `-3` и т. д. Если файл указан явно и уже существует, он перезаписывается без вопросов. |
-| `-d`, `--duration <секунды>` | Остановиться через N секунд (положительное число, можно дробное). Без него запись идёт до Ctrl+C. |
-| `--fps <N>` | Кадров в секунду, от 1 до 240. По умолчанию 30. |
-| `--crf <N>` | Качество, значение `-crf` для ffmpeg, от 0 до 51 (0 — без потерь, 51 — худшее). По умолчанию 20. Действует только для кодеков с параметром `crf` (`libx264`, `libx265`, `libvpx-vp9`, `libaom-av1`, `libsvtav1`); другие кодеки (например, `h264_nvenc`, `mpeg4`) его молча игнорируют и пишут со своим качеством по умолчанию. |
-| `--codec <имя>` | Видеокодек ffmpeg (`-c:v`). По умолчанию `libx264`. `--codec auto` перебирает `h264_nvenc`, `h264_qsv`, `h264_amf`: берётся первый, который есть в ffmpeg и реально кодирует пробный кадр, иначе `libx264`; выбранный кодек печатается строкой «Кодек: … (автовыбор)». Если `--preset` задан вручную, а автовыбор взял аппаратный кодек (у него свои имена пресетов), пресет не применяется и печатается предупреждение. Для аппаратных кодеков `--crf` переводится в их параметр качества (`-cq` у nvenc, `-global_quality` у qsv, `-qp_*` у amf); шкалы похожи, но не совпадают с x264, так что одинаковый `--crf` даёт близкое, а не тождественное качество. Пиксельный формат всегда `yuv420p`. Если ffmpeg не принимает кодек (опечатка, `h264_nvenc` без видеокарты NVIDIA), печатается его собственное сообщение с префиксом `ffmpeg:`, код выхода 1. |
-| `--no-keep-alive` | Не защищать окно от сворачивания. |
-| `--border` | Показывать жёлтую рамку захвата Windows вокруг окна. По умолчанию рамка скрыта. |
-| `--audio` | Записать и звук приложения окна в тот же MP4. По умолчанию выключено, без флага ничего не меняется. Нужна Windows 11 (или Windows Server 2022), сборка 20348+; `-o` — `.mp4`, `.mov`, `.mkv` или `.m4v`; подробности в разделе «Звук (`--audio`)». |
-| `--capture <режим>` | Способ захвата кадров: `wgc` (по умолчанию), `gdi` или `dxgi`. Подробности и компромиссы — в разделе «Режимы захвата». `--border` действует только в `wgc`. |
-| `--vfr` | Переменная частота кадров: кадр пишется, только если картинка изменилась (`--fps` тогда верхняя граница частоты). Файл меньше, нагрузка на процессор ниже, особенно на статичном окне. Нужен ffmpeg 5.1+. См. «Переменная частота кадров». |
-| `--preset <имя>` | Пресет кодека (`-preset`). По умолчанию `veryfast` для `libx264` и `libx265` (заметно легче для процессора, чем `medium` ffmpeg), для остальных кодеков ничего не передаётся: у них свои имена пресетов (например, `p4` у `h264_nvenc`). |
-| `--no-fragment` | Писать обычный MP4. По умолчанию MP4/MOV/M4V пишутся фрагментами (раз в секунду): если запись оборвётся (убит процесс, пропало питание), файл всё равно проигрывается, теряется не больше секунды. Некоторые редакторы хуже работают с фрагментированным MP4. С `--audio` итоговый файл после склейки обычный. |
-| `--scale <доля>` | Уменьшить кадр: число от 0.1 до 1 (`0.5` — вдвое по каждой стороне; размер округляется до чётного). Уменьшает `ffmpeg` фильтром `scale` с усреднением (`area`), так что текст остаётся читаемым. Файл меньше, кодирование легче; по трубе всё равно идёт кадр полного размера. `1` — без изменений (по умолчанию). |
-| `--wait <секунды>` | Если окна ещё нет, ждать его появления (список окон перечитывается дважды в секунду) не дольше этого времени; по истечении обычная ошибка «окно не найдено», код 1. Удобно в скриптах: `wincap record "Игра" --wait 60`. По умолчанию не ждать. Ctrl+C во время ожидания завершает программу без записи. |
-| `--no-cursor` | Не рисовать курсор мыши. По умолчанию курсор в записи есть во всех трёх режимах: в `wgc` его рисует сама система, в `gdi` и `dxgi` `wincap` снимает вид и положение курсора и накладывает его на кадр (цвет и прозрачность восстанавливаются, текстовый «I» получается белым). |
-| `--split <время>` | Резать запись на файлы по столько времени: `30m`, `1h`, `1h30m`, `90s` или число секунд (не меньше 5 с). Файлы получают номера перед расширением: `видео-001.mp4`, `видео-002.mp4`. Следующий файл начинается сразу, кадры на стыке не теряются; с `--vfr` каждый файл сам по себе длится столько, сколько шла его часть. Резать можно по времени, а не по размеру. С `--audio` звук пишется одним потоком на всю запись, а после остановки каждый файл склеивается со своим отрезком (каждый кусок получает звук, начиная с момента своего первого кадра); пока запись идёт, видео кусков лежит во временных `<выход>.video.tmp-001.mp4` и т. д., и готовые файлы появляются в конце. Каждый кусок — обычный самостоятельный файл, так что длинную запись можно подрезать и при обрыве потерять только последний кусок. |
-
-Примеры:
-
-```
-# 10 секунд окна Chrome в test.mp4
+# 10 seconds of Chrome into test.mp4
 wincap record chrome -d 10 -o test.mp4
 
-# по PID, до Ctrl+C, файл capture-<дата-время>.mp4
+# by PID, until Ctrl+C; file name is capture-<date>-<time>.mp4
 wincap record 12345
 
-# по части заголовка, 60 кадров/с, качество повыше
-wincap record "Блокнот" --fps 60 --crf 16
+# 60 fps, higher quality
+wincap record notepad --fps 60 --crf 16
 
-# без защиты от сворачивания и с рамкой захвата
-wincap record notepad --no-keep-alive --border
-
-# картинка и звук приложения, 30 секунд
+# picture plus the application's sound, 30 seconds
 wincap record chrome --audio -d 30 -o with-sound.mp4
+
+# long session: hardware encoder, half size, a new file every 30 minutes
+wincap record "My Game" --codec auto --scale 0.5 --split 30m --wait 60
 ```
 
-Остановка: Ctrl+C, истечение `-d` или закрытие окна. При любом из этих вариантов `ffmpeg` закрывается, файл дописывается, защита от сворачивания снимается. В конце печатается итог: `Готово: N кадров, N.N с, файл «...»`. С `--audio` к нему добавляется итог звука: `, со звуком`, `, звук беззвучный`, `, без звука (звука не было)`, `, без звука (звук не записан)` или `, звук не склеен` (см. «Звук»). Строка `Запись началась: WxH` показывает размер видео в файле (уже обрезанный до чётных).
+Stop with `Ctrl+C`, when `-d` elapses, or when the window closes. ffmpeg is closed, the file is finalized, and the protection is removed.
 
-Если остановка зависла (например, `ffmpeg` не отвечает), второй Ctrl+C завершает `wincap` сразу, с кодом выхода 130: `ffmpeg` получает конец входных данных и дописывает файл сам, насколько успеет. С `--audio` временные файлы `<выход>.video.tmp.mp4` и `<выход>.audio.tmp.wav` при этом остаются рядом с `-o`, и сообщение о выходе называет оба пути. Второй Ctrl+C во время склейки («Склеиваю видео и звук…») тоже завершает `wincap` сразу: уже запущенный `ffmpeg` склейки может дописать `-o` в фоне, временные файлы остаются (см. «Звук»).
+## Commands
 
-### `doctor [--codec <имя>] [--json]`
-
-Диагностика: проверяет окружение без записи и печатает по строке на проверку — `[ OK ]`, `[WARN]`, `[FAIL]` или `[SKIP]`; у непрошедшей проверки следующей строкой с отступом идёт подсказка. Проверки по порядку:
-
-С `--json` вместо строк выводится один JSON-объект: `{"ok": true|false, "checks": [{"name", "status", "detail", "hint"}]}`; `status` — `ok`, `warn`, `fail` или `skip`, `hint` — строка или `null`. Код выхода тот же (1, если есть хоть один `fail`).
-
-1. **ffmpeg** — найден ли, где (`из WINCAP_FFMPEG`, `рядом с wincap.exe` или `из PATH`, см. «Где `wincap` ищет ffmpeg») и какая версия (из `ffmpeg -version`; если её не разобрать — «версия неизвестна»). Не найден или `WINCAP_FFMPEG` указывает на несуществующий файл — `[FAIL]`.
-2. **Windows Graphics Capture** — доступен ли захват окон (нужна Windows 10 1903 или новее). Нет — `[FAIL]`.
-3. **Захват монитора (`--capture dxgi`)** — открывается ли Desktop Duplication основного монитора. Нет — `[WARN]`: режим по умолчанию (`wgc`) от него не зависит.
-4. **Рамка захвата** — можно ли её скрыть (Windows 11, сборка 22000+). Нет — `[WARN]`: запись работает, но с рамкой.
-5. **Кодек** — ffmpeg кодирует один пробный кадр 256×256 кодеком `--codec` (`auto` — сначала выбирает кодек, как `record`, и показывает выбор: `auto → h264_nvenc кодирует`) (по умолчанию `libx264`, как у `record`) с теми же параметрами, что и `record`, во временный файл, который потом удаляется. Ошибка — `[FAIL]` с первой строкой сообщения ffmpeg (например, `h264_nvenc` без видеокарты NVIDIA); на проверку отводится 10 с. Без ffmpeg — `[SKIP]`.
-6. **Звук (`--audio`)** — сборка Windows 20348+. Нет — `[WARN]`: картинку записывать можно, звук нет.
-
-В конце строка `Итог: всё в порядке`, `Итог: есть предупреждения (N)` или `Итог: есть проблемы (N)`. Код выхода 0, если нет ни одного `[FAIL]` (предупреждения не в счёт), иначе 1.
+### `list`
 
 ```
-wincap doctor
-wincap doctor --codec h264_nvenc
+wincap list [filter] [--json]
 ```
 
-## Рамка захвата
+Shows visible top-level windows with a non-empty title: PID, process name, size, title. Sizes are in physical pixels (the visible window bounds, which is what ends up in the recording, rounded down to even numbers). Minimized windows are marked `[свёрнуто]` and show the size they will return to. The optional `filter` is a case-insensitive substring of the title or process name.
 
-Windows по умолчанию рисует вокруг захватываемого окна жёлтую рамку. `wincap` её скрывает. Это возможно только на Windows 11; на более старых системах запись идёт с рамкой, и печатается одна строка об этом. Флаг `--border` оставляет рамку.
+Microsoft Store (UWP) apps belong to `ApplicationFrameHost.exe`, so their window can be recorded but the app's sound comes from a different process and `--audio` will not capture it (a warning is printed).
 
-## Защита от сворачивания
+With `--json` the output is one line: an array of `{"hwnd", "pid", "process", "title", "width", "height", "minimized"}`, or `[]` when nothing matches.
 
-Включена по умолчанию (отключается `--no-keep-alive`). Если пользователь сворачивает окно, `wincap` сразу возвращает его на место без активации: фокус не отбирается, позиция и размер не меняются. Если окно сворачивается медленно (событие о сворачивании приходит раньше, чем окно свернулось), `wincap` перепроверяет его каждые 50 мс в течение полсекунды. Если окно всё же осталось свёрнутым дольше секунды при включённой защите, печатается предупреждение: запись в это время стоит на одном кадре.
+### `record`
 
-Если окно уже свёрнуто в момент старта, оно возвращается до начала записи. Если вернуть его не удалось или защита отключена (`--no-keep-alive`), `wincap` печатает одну строку «…жду, пока окно развернут…» и ждёт без ограничения времени: запись начинается, когда окно развернут (размер видео — настоящий размер окна, а не свёрнутого), а Ctrl+C или закрытие окна в это время завершают `wincap` без файла (код выхода 1).
+```
+wincap record <window> [flags]
+```
 
-`Ctrl+Alt+P` ставит защиту на паузу и снимает с паузы; каждое переключение печатает строку («Защита от сворачивания на паузе…» / «Защита снова включена.»). Если сочетание занято другой программой, защита всё равно работает, а при старте печатается, что пауза недоступна. Окно, свёрнутое во время паузы, при снятии паузы не возвращается: защита реагирует только на новые сворачивания. Если окно осталось свёрнутым, разверните его вручную: дальше оно снова защищено.
+`<window>` is a PID, a title fragment, or a process name. A number that matches the PID of some window is treated as a PID; otherwise it is a case-insensitive substring match. If several windows match, the largest one is chosen.
 
-## Окно закрылось, изменило размер
+| Flag | Description |
+|---|---|
+| `-o`, `--output <file>` | Output file. Default: `capture-YYYYMMDD-HHMMSS.mp4` (local time) in the current folder, so a new recording never overwrites an older one (`-2`, `-3`, … is appended on a clash). An explicit existing file is overwritten without asking. |
+| `-d`, `--duration <sec>` | Stop after N seconds (fractions allowed). Default: until Ctrl+C. |
+| `--fps <N>` | Frames per second, 1–240. Default 30. |
+| `--crf <N>` | Quality, ffmpeg's `-crf`, 0–51 (0 lossless, 51 worst). Default 20. Applies to codecs with a `crf` parameter; hardware codecs get it translated to their own quality parameter (`-cq`, `-global_quality`, `-qp_*`), which is similar but not identical to x264. |
+| `--codec <name>` | ffmpeg video codec (`-c:v`). Default `libx264`. `--codec auto` tries `h264_nvenc`, `h264_qsv`, `h264_amf` and takes the first one that is present and actually encodes a probe frame, else `libx264`. The pixel format is always `yuv420p`. |
+| `--preset <name>` | Codec preset. Default `veryfast` for `libx264`/`libx265` (much lighter on the CPU than `medium`); nothing is passed for other codecs. |
+| `--no-keep-alive` | Do not protect the window from being minimized. |
+| `--border` | Show the yellow Windows capture border (hidden by default; `wgc` only). |
+| `--audio` | Also record the window application's sound into the same file. Windows 11, build 20348+; `-o` must be `.mp4`, `.mov`, `.mkv`, or `.m4v`. See [Audio](#audio---audio). |
+| `--capture <mode>` | `wgc` (default), `gdi`, or `dxgi`. See [Capture modes](#capture-modes). |
+| `--vfr` | Variable frame rate: write a frame only when the picture changed. See [Variable frame rate](#variable-frame-rate---vfr). |
+| `--no-fragment` | Write a regular MP4. By default MP4/MOV/M4V are fragmented every second, so a killed process or power loss costs at most one second of video. Some editors handle fragmented MP4 worse. |
+| `--scale <ratio>` | Shrink the frame: 0.1–1 (`0.5` halves both sides, rounded to even) using ffmpeg's `area` filter, so text stays readable. The pipe still carries full-size frames. |
+| `--wait <sec>` | If the window does not exist yet, wait for it for up to this long (the window list is re-read twice a second). Handy in scripts. |
+| `--no-cursor` | Do not draw the mouse cursor (drawn by default in all three modes). |
+| `--split <time>` | Start a new file every so often: `30m`, `1h`, `1h30m`, `90s`, or plain seconds (minimum 5 s). See [Splitting](#splitting-long-recordings---split). |
 
-- Окно закрыто посреди записи: файл дописывается, печатается «Окно закрыто — запись завершена.», код выхода 0 (если записан хотя бы один кадр). Если окно закрылось до первого кадра, файл не создаётся, код выхода 1.
-- Запись также останавливается, когда процесс окна завершился или его pid занял другой процесс (сверяется время создания процесса; если процесс открыть нельзя, например из-за повышенных прав, проверка пропускается): печатается «Процесс окна завершился или заменён — запись остановлена.», код выхода 0 (если записан хотя бы один кадр).
-- Размер видео фиксируется по первому кадру. Если окно потом меняет размер, кадры масштабируются к исходному размеру, и файл остаётся целым. Нечётные ширина и высота обрезаются до чётных (требование `yuv420p`).
-- Не свёрнутое окно не отдало ни одного кадра за 5 секунд (окно нулевого размера или не рисуется): «захват не отдал ни одного кадра…», файл не создаётся, код выхода 1. Ожидание свёрнутого окна в эти 5 секунд не входит.
-- Ctrl+C до первого кадра: «Остановлено до первого кадра, файл не записан.», код выхода 1.
-- Захват Windows остановился сам, а окно осталось открытым: записанное сохраняется, печатается ошибка захвата, код выхода 1.
-- Ошибки (окно не найдено, `ffmpeg` не найден или не запустился, файл занят, неверный кодек, `ffmpeg` умер) завершаются с кодом 1; сообщения самого `ffmpeg` печатаются с префиксом `ffmpeg:`. Защита от сворачивания при этом снимается.
+The final line reports the result: frames, seconds, and the file (or file list). With `--audio` it ends with `со звуком` (with sound), `звук беззвучный` (track is silent), `без звука (звука не было)`, `без звука (звук не записан)`, or `звук не склеен` (not muxed).
 
-Коды выхода `record`: 0 — файл записан (в том числе без звука, если звук с `--audio` не склеился); 1 — ошибка или файл не записан (в том числе если с `--audio` видео не удалось переименовать в `-o`); 130 — повторный Ctrl+C.
+If stopping hangs (for example ffmpeg does not respond), a second `Ctrl+C` exits at once with code 130; ffmpeg finalizes the file on its own as far as it can. With `--audio` the temporary files stay next to `-o` and their paths are printed.
 
-## Как это устроено
+**Exit codes:** `0` file recorded (also without sound if the audio could not be muxed); `1` error or no file written; `130` second `Ctrl+C`.
 
-Кадры окна приходят через WGC (крейт `windows-capture`, только захват), хранится последний кадр, а основной цикл с заданной частотой отправляет его как сырой BGRA по трубе в `ffmpeg`, который пишет MP4. Защита от сворачивания — отдельный поток: хук WinEvent (`EVENT_SYSTEM_MINIMIZESTART`) только для целевого окна возвращает его (`SW_SHOWNOACTIVATE`) и переносит на задний план; если окно ещё не успело свернуться, поток перепроверяет его по таймеру.
+### `doctor`
 
-## Звук (`--audio`)
+```
+wincap doctor [--codec <name>] [--json]
+```
 
-С `--audio` в тот же MP4 попадает звук приложения, которому принадлежит окно: записывается звук дерева процессов окна (PID берётся из найденного окна) через WASAPI process loopback, тем же механизмом, что и в [procear](https://github.com/W1ckeddamn/procear). Видео при склейке копируется (`-c:v copy`), звук кодируется в AAC. Без флага звук не пишется и ничего не меняется: ни файлы, ни вывод.
+Checks the environment without recording and prints one line per check: `[ OK ]`, `[WARN]`, `[FAIL]`, or `[SKIP]`, with a hint under any check that did not pass.
 
-**Требования.** Запись звука процесса работает только на Windows 11 (или Windows Server 2022), сборка 20348 или новее. Если система старше или звук не удалось запустить, печатается одна строка («Предупреждение: не удалось начать запись звука: …. Запись продолжается без звука.»), а видео пишется без звука. Итоговая строка в этом случае заканчивается словами «без звука (звук не записан)».
+1. **ffmpeg**: found or not, where from, and which version. Missing, or `WINCAP_FFMPEG` points nowhere: `[FAIL]`.
+2. **Windows Graphics Capture**: available (Windows 10 1903+). No: `[FAIL]`.
+3. **Monitor capture (`--capture dxgi`)**: Desktop Duplication opens on the primary monitor. No: `[WARN]`, the default mode does not depend on it.
+4. **Capture border**: can be hidden (Windows 11, build 22000+). No: `[WARN]`.
+5. **Codec**: ffmpeg encodes one 256×256 probe frame with the selected codec (`auto` resolves the choice first and shows it). Failure: `[FAIL]` with ffmpeg's first message line. Without ffmpeg: `[SKIP]`.
+6. **Audio (`--audio`)**: Windows build 20348+. No: `[WARN]`, picture still works.
 
-**Окно без звука.** Если приложение ничего не играет, Windows отдаёт непрерывную тишину. Такая дорожка (все сэмплы нулевые) всё равно склеивается, но `wincap` это замечает: печатается «Звук записан, но приложение ничего не воспроизводило (дорожка беззвучная)», итог заканчивается словами «звук беззвучный». Сообщение «Звука не было: …» и итог «без звука (звука не было)» появляются, только если звуковых данных не пришло вообще: тогда склейка пропускается, `-o` содержит видео без звуковой дорожки. Существование процесса отдельно не проверяется: PID берётся из найденного окна.
+The exit code is 0 unless there is a `[FAIL]`. With `--json` the output is one object: `{"ok": bool, "checks": [{"name", "status", "detail", "hint"}]}`.
 
-**Синхронизация.** `wincap` замеряет моменты первого кадра видео и первого блока звука и сдвигает начало звука на эту разницу. Точность — десятки миллисекунд (одно наблюдение ≈50 мс). Длина звука подгоняется под длину видео: короткий звук дополняется тишиной, длинный обрезается. Часы звука и видео независимы, поэтому на длинных записях звук может разойтись с картинкой примерно на 0,2 с за час.
+## Capture modes
 
-**Временные файлы.** Пока идёт запись, видео пишется в `<выход>.video.tmp.mp4`, звук в `<выход>.audio.tmp.wav` (имена получаются добавлением суффикса к полному имени `-o`, рядом с ним). После остановки печатается «Склеиваю видео и звук…», и после успешной склейки оба файла удаляются.
+`--capture` chooses how frames of the window are obtained.
 
-**Если что-то пошло не так.** Видео не теряется ни в одном случае:
-
-- Склейка не удалась (нет места, повреждённый звук, `ffmpeg` не запустился): `-o` — видео без звука, записанный звук остаётся рядом как `<полное имя -o>.wav` (для `out.mp4` это `out.mp4.wav`; существующий файл с этим именем заменяется), печатается сообщение с обоими путями, итог заканчивается словами «звук не склеен». Код выхода при этом 0, если видео записано. Заголовок WAV хранит длину данных в 32 битах, поэтому у сохранённого `.wav` длиннее примерно 3,1 ч (4 ГиБ данных) заголовок неверен: часть программ покажет его короче; `ffmpeg` с `-ignore_length 1` прочитает его целиком (сама склейка `wincap` так и делает).
-- Поток записи звука не удалось корректно закончить (WAV может оказаться недописанным): склейка не выполняется, `-o` — видео без звука, WAV остаётся на месте как `<выход>.audio.tmp.wav`, его путь печатается.
-- Чтение звука прервалось посреди записи: печатается «Предупреждение: звук прервался: …», склеивается звук, записанный до этого момента, дальше дорожка дополняется тишиной.
-- Временное видео не удалось переименовать в `-o` (например, `-o` открыт в проигрывателе): видео остаётся как `<выход>.video.tmp.mp4`, итоговая строка называет этот путь, код выхода 1.
-- Ошибка самой записи видео (код выхода 1): с кадрами записанное видео по возможности переименовывается в `-o`, звук может остаться рядом.
-- Повторный Ctrl+C (во время остановки или склейки): процесс завершается сразу, временные файлы остаются, их пути печатаются; уже запущенный `ffmpeg` склейки может дописать `-o` в фоне.
-
-**Формат выходного файла.** С `--audio` `-o` должен иметь расширение `.mp4`, `.mov`, `.mkv` или `.m4v` (регистр не важен): в эти контейнеры склеиваются видео и звук AAC. С любым другим расширением (например, `.webm`) или без расширения `record --audio` сразу завершается с ошибкой (код 1), до поиска окна и начала записи. Без `--audio` расширение не проверяется.
-
-Только звук, без видео, по-прежнему записывает [procear](https://github.com/W1ckeddamn/procear).
-
-## Режимы захвата
-
-`--capture` выбирает, как `wincap` получает кадры окна. У каждого режима свои плюсы и минусы:
-
-| Режим | Как работает | Плюсы | Минусы |
+| Mode | How it works | Pros | Cons |
 |---|---|---|---|
-| `wgc` (по умолчанию) | Windows Graphics Capture одного окна | Быстро, окна с GPU-отрисовкой снимаются нормально, видно курсор, перекрытие другими окнами не мешает | Нужна Windows 10 1903+; рамка скрывается только в Windows 11; свёрнутое окно перестаёт отдавать кадры (для этого и нужна защита от сворачивания) |
-| `gdi` | `PrintWindow` одного окна | Работает на любой Windows, без рамки, снимает и перекрытое окно | Медленно (на большом окне порядка 10–30 кадров в секунду); у окон с GPU-отрисовкой (игры, браузеры с ускорением) бывают чёрные кадры; курсор накладывается самим `wincap` (`--no-cursor` убирает); свёрнутое окно снять нельзя |
-| `dxgi` | Desktop Duplication монитора, из кадра вырезается область окна | Быстро, без рамки, видит то, что WGC иногда пропускает | Записывается **то, что видно на экране**: если окно перекрыто другим, в видео попадёт окно сверху; свёрнутое окно снять нельзя; курсор накладывается самим `wincap` (`--no-cursor` убирает); повёрнутые мониторы и режим HDR не поддерживаются; только монитор, на котором лежит окно (при переходе на другой монитор дублирование переключается само) |
+| `wgc` (default) | Windows Graphics Capture of one window | Fast, GPU-rendered windows are fine, cursor is drawn by the system, other windows covering it do not matter | Windows 10 1903+; border hidden only on Windows 11; a minimized window stops delivering frames (hence the anti-minimize protection) |
+| `gdi` | `PrintWindow` of one window | Works on any Windows, no border, captures covered windows | Slow (roughly 10–30 fps on a large window); GPU-rendered windows (games, accelerated browsers) can come out black; cursor is overlaid by `wincap`; cannot capture a minimized window |
+| `dxgi` | Desktop Duplication of the monitor, the window's region is cropped out | Fast, no border, sees what WGC sometimes misses | Records **what is visible on screen**: if another window covers it, that window appears in the video; no minimized windows; cursor overlaid by `wincap`; rotated monitors and HDR are not supported; only the monitor the window is on (follows it to another monitor) |
 
-Когда окно отдаёт чёрные кадры, `wincap` предупреждает об этом и предлагает другой режим. Размер видео во всех режимах одинаковый: видимые границы окна. Защита от сворачивания, `--audio`, остановка по закрытию окна и по смене процесса работают одинаково в любом режиме. Если окно не меняется, последний кадр просто повторяется во всех режимах.
+When a window delivers black frames, `wincap` warns about it and suggests another mode. The video size is the same in all modes (the visible window bounds). Anti-minimize, `--audio`, and stopping on window close behave identically in every mode.
 
-## Переменная частота кадров
+## Anti-minimize protection
 
-По умолчанию `wincap` пишет кадры с постоянной частотой `--fps` и на неподвижном окне кодирует одинаковые кадры. С `--vfr` кадр отдаётся ffmpeg только тогда, когда картинка действительно изменилась (сравнение точное, по пикселям), а метка времени кадра — момент, когда он пришёл. Видео при этом идёт столько, сколько шла запись: последний кадр дублируется в момент остановки, чтобы его длительность дошла до конца.
+On by default (`--no-keep-alive` turns it off). When the user minimizes the window, `wincap` restores it right away without activating it: focus is not stolen, position and size do not change. A slowly minimizing window is re-checked every 50 ms for half a second. If the window stays minimized for over a second despite the protection, a warning is printed (the recording is stuck on one frame meanwhile).
 
-- Статичное окно: вместо 30 кадров в секунду в файле несколько кадров за всю запись, файл заметно меньше.
-- Меняющееся окно: кадров столько, сколько изменений, но не чаще `--fps` в секунду.
-- В итоговой строке «кадров» — это записанные кадры, а секунды — реальная длительность.
-- Звук (`--audio`) синхронизируется так же, как без `--vfr`.
-- Минусы: часть видеоредакторов и плееров хуже работает с переменной частотой (рывки при перемотке, «плавающая» синхронизация звука). Если файл пойдёт в монтаж, лучше записать без `--vfr` или потом привести к постоянной частоте: `ffmpeg -i in.mp4 -r 30 out.mp4`. Нужен ffmpeg 5.1 и новее (опция `-fps_mode`).
-- Предупреждение о чёрных кадрах работает как раньше: детектор смотрит на каждый такт `--fps`, а не только на записанные кадры.
+If the window is already minimized at start it is restored before recording begins. If that fails (or protection is off), `wincap` prints one line and waits without a time limit until the window is restored; `Ctrl+C` or closing the window then ends the program without a file (exit code 1).
 
-## Ограничения
+`Ctrl+Alt+P` pauses and resumes the protection. If another program owns that hotkey, protection still works and a line at start says the pause is unavailable. A window minimized during a pause is not restored when the pause ends; restore it by hand and it is protected again.
 
-- **Дрейф звука не обнаружен.** Замер на этой машине (непрерывный тон, звук приложения через WASAPI): за 30 с записано на 9 мс меньше звука, чем прошло времени, за 15 мин (900 с) — на 11 мс, то есть наклон около 2 мкс в секунду (≈2 ppm, около 8 мс за час), а сами 9–11 мс — постоянный сдвиг на старте и остановке. Поправка не нужна. Замер повторяется командой `WINCAP_DRIFT_SECS=900 cargo test --release --test record_e2e audio_clock_drift -- --ignored --nocapture`; на другом звуковом устройстве результат может отличаться. Паузы в звуке дрейф не вызывают: проверка «тон 5 с, тишина 5 с, тон 5 с» дала 14,99 с звука на 15,02 с времени (WASAPI присылает блоки тишины, и они записываются).
+The **yellow capture border** Windows draws around captured windows is hidden by default (Windows 11 only); older systems record with the border and print one line about it. `--border` keeps it.
 
-- Окна с защитой от захвата (DRM) и игры в эксклюзивном полноэкранном режиме дают чёрные кадры. Если чёрные кадры идут около двух секунд подряд, печатается предупреждение; запись при этом продолжается. Игры в режиме «окно без рамки» обычно захватываются нормально.
-- При возврате свёрнутого окна оно ненадолго мелькает.
-- Пока защита включена, окно нельзя свернуть вручную: поставьте её на паузу (`Ctrl+Alt+P`) или запускайте с `--no-keep-alive`.
-- Возвращённое окно переносится на задний план (`HWND_BOTTOM`). Если у окна было свойство «поверх всех окон», оно при этом теряется.
-- Звук только с `--audio`, и только на Windows 11 (или Windows Server 2022), сборка 20348+.
-- Видны только окна верхнего уровня с заголовком, не скрытые и не служебные; записывается одно окно за запуск.
-- Рамку захвата можно скрыть только на Windows 11.
+## Audio (`--audio`)
 
-## Лицензия
+With `--audio` the sound of the window's process tree (PID taken from the found window) is recorded via WASAPI process loopback, the same mechanism as [procear](https://github.com/W1ckeddamn/procear), and muxed into the same MP4. Video is copied (`-c:v copy`), audio is encoded to AAC. Without the flag nothing changes.
 
-MIT, см. [LICENSE](LICENSE).
+- **Requirements**: Windows 11 / Server 2022, build 20348+. On an older system, or if audio cannot start, one warning line is printed and the video is recorded without sound.
+- **Silent app**: if the application plays nothing, Windows delivers continuous silence. The track is still muxed and reported as silent. "No sound at all" (not a single audio block arrived) skips muxing and leaves a video-only file.
+- **Sync**: `wincap` measures the moment of the first video frame and the first audio block and shifts the audio by the difference (accuracy tens of milliseconds). Audio length is fitted to video length. Measured clock drift is negligible, see [Limitations](#limitations).
+- **Temporary files**: while recording, video goes to `<output>.video.tmp.mp4` and sound to `<output>.audio.tmp.wav`. After stopping, `wincap` muxes them and removes both.
+- **Output format**: `-o` must be `.mp4`, `.mov`, `.mkv`, or `.m4v`; otherwise `record --audio` fails immediately, before looking for the window.
+- **Video is never lost.** If muxing fails, `-o` is the video without sound and the recorded sound stays beside it as `<output>.wav`. If the audio thread cannot be closed cleanly, the WAV is left at its temporary path. If audio breaks mid-recording, the sound up to that point is muxed. If renaming the temporary video to `-o` fails (for example, `-o` is open in a player), the video stays as `<output>.video.tmp.mp4`, its path is printed, and the exit code is 1.
+
+Audio-only recording is still [procear](https://github.com/W1ckeddamn/procear)'s job.
+
+## Variable frame rate (`--vfr`)
+
+By default frames are written at a constant `--fps`, so a static window encodes identical frames. With `--vfr` a frame goes to ffmpeg only when the picture actually changed (exact pixel comparison) and is timestamped with its arrival time. The last frame is duplicated at stop so the video lasts as long as the recording.
+
+- Static window: a handful of frames for the whole recording instead of 30 per second; much smaller file.
+- Changing window: as many frames as there are changes, at most `--fps` per second.
+- Audio is synchronized exactly as without `--vfr`.
+- Downside: some editors and players handle variable frame rate worse (seeking jerks, drifting A/V sync). For editing, record without `--vfr` or convert afterwards: `ffmpeg -i in.mp4 -r 30 out.mp4`. Needs ffmpeg 5.1+.
+
+## Splitting long recordings (`--split`)
+
+`--split 30m` starts a new file every 30 minutes: `rec-001.mp4`, `rec-002.mp4`, … The next encoder starts before the previous one closes, so no frame is lost at the seam. Each piece is an ordinary standalone file, so after a crash only the last piece is at risk. With `--vfr` every piece lasts as long as its part of the recording.
+
+Works with `--audio`: the sound is recorded as one stream for the whole session and, after stopping, every file is muxed with its own slice of it (starting from that file's first frame). While recording, the pieces live in temporary `<output>.video.tmp-001.mp4`, … and the final files appear at the end. If muxing one piece fails, that file stays video-only and the whole sound is kept as `<output>.wav`.
+
+## When the window closes or resizes
+
+- **Window closed mid-recording**: the file is finalized, exit code 0 (if at least one frame was written). Closed before the first frame: no file, exit code 1.
+- **Process ended or its PID was taken by another process** (compared by process creation time; skipped if the process cannot be opened, for example due to elevation): recording stops, exit code 0.
+- **Window resized**: the video size is fixed by the first frame; later frames are scaled to it. Odd widths and heights are cut to even (a `yuv420p` requirement).
+- **No frames in 5 seconds** from a non-minimized window (zero size or not drawing): error, no file, exit code 1.
+- **`Ctrl+C` before the first frame**: no file, exit code 1.
+- **Capture stopped by itself while the window is open**: what was recorded is kept, an error is printed, exit code 1.
+- **Errors** (window not found, ffmpeg missing or died, file busy, bad codec) exit with code 1; ffmpeg's own messages are printed with the prefix `ffmpeg:`. The protection is removed in every case.
+
+## How it works
+
+Frames arrive through WGC (the `windows-capture` crate, capture only); the latest frame is stored and the main loop sends it at the target rate as raw BGRA through a pipe to `ffmpeg`, which writes the MP4. The anti-minimize protection is a separate thread: a WinEvent hook (`EVENT_SYSTEM_MINIMIZESTART`) watches only the target window, restores it (`SW_SHOWNOACTIVATE`) and moves it to the back; if the window has not yet minimized, a timer re-checks it. `gdi` and `dxgi` produce frames into the same shared slot, so everything downstream is identical.
+
+## Limitations
+
+- **Audio clock drift: none detected.** Measured on a development machine (continuous tone, application sound through WASAPI): 9 ms less sound than elapsed time over 30 s and 11 ms over 15 minutes (900 s), a slope of about 2 µs per second (≈8 ms per hour); the constant 9–11 ms is a start/stop offset. Pauses in the sound do not cause drift either (a "5 s tone, 5 s silence, 5 s tone" test gave 14.99 s of audio for 15.02 s of wall time). The measurement is repeatable with `WINCAP_DRIFT_SECS=900 cargo test --release --test record_e2e audio_clock_drift -- --ignored --nocapture`; other audio devices may behave differently.
+- Windows with capture protection (DRM) and games in exclusive fullscreen give black frames. After about two seconds of black frames a warning is printed and recording continues. Borderless-window games are usually fine.
+- A restored window flickers briefly.
+- While protection is on, the window cannot be minimized by hand: pause it (`Ctrl+Alt+P`) or run with `--no-keep-alive`.
+- A restored window is moved to the back (`HWND_BOTTOM`); an "always on top" flag is lost.
+- Sound only with `--audio`, and only on Windows 11 / Server 2022, build 20348+.
+- Only visible top-level windows with a title are listed; one window is recorded per run.
+- `--split` pieces with `--audio` appear only after the recording stops.
+- The capture border can be hidden only on Windows 11.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

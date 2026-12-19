@@ -3,3 +3,4 @@ target/
 .superpowers/
 *.wav
 *.tmp.*
+docs/superpowers/

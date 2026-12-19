@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.95"
 description = "Record the picture of a single Windows window (Windows Graphics Capture + ffmpeg)"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/W1ckeddamn/wincap"
+keywords = ["screen-recording", "windows", "capture", "ffmpeg"]
+categories = ["multimedia::video", "command-line-utilities"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }

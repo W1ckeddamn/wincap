@@ -1,3 +1,5 @@
 target/
 *.mp4
 .superpowers/
+*.wav
+*.tmp.*

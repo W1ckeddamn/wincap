@@ -260,11 +260,13 @@ fn record_loop<S: SampleSource>(
 mod tests {
     use super::*;
 
-    /// Every read takes `delay`: longer than the stop timeout below.
-    struct Slow(Duration);
+    /// Every read takes `delay`: longer than the stop timeout below. `reading` is set once a
+    /// read has begun, so a test can stop the recorder while it is certainly inside one.
+    struct Slow(Duration, Arc<AtomicBool>);
 
     impl SampleSource for Slow {
         fn read(&mut self, _timeout_ms: u32) -> Result<Vec<f32>, String> {
+            self.1.store(true, Ordering::SeqCst);
             std::thread::sleep(self.0);
             Ok(Vec::new())
         }
@@ -276,8 +278,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let wav = dir.join("slow.wav");
         let read = Duration::from_millis(1500);
-        let mut rec = AudioRecorder::start_with(move || Ok(Slow(read)), &wav).unwrap();
+        let reading = Arc::new(AtomicBool::new(false));
+        let flag = reading.clone();
+        let mut rec = AudioRecorder::start_with(move || Ok(Slow(read, flag)), &wav).unwrap();
         rec.join_timeout = Duration::from_millis(50);
+        // Without this a slow machine may stop the thread before its first read: it would then
+        // exit at once with `Ok` instead of being stuck.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !reading.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the source never started reading"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let t = Instant::now();
         let r = rec.stop();
         assert!(matches!(r, Err(AudioError::Thread)), "{r:?}");

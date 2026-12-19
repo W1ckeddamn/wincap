@@ -708,9 +708,12 @@ mod tests {
 
     impl SampleSource for Fake {
         fn read(&mut self, _timeout_ms: u32) -> Result<Vec<f32>, String> {
-            std::thread::sleep(self.delay);
+            // Flag first, then sleep: a slow source is then known to be inside a read already.
             if self.blocks.is_empty() {
                 self.drained.store(true, Ordering::SeqCst);
+            }
+            std::thread::sleep(self.delay);
+            if self.blocks.is_empty() {
                 Ok(Vec::new())
             } else {
                 Ok(self.blocks.remove(0))
@@ -769,9 +772,7 @@ mod tests {
         let drained = start_fake(&mut s, blocks, delay);
         s.video_started();
         fs::write(&video, b"VIDEO").unwrap();
-        if delay < Duration::from_secs(1) {
-            wait_drained(&drained);
-        }
+        wait_drained(&drained);
         (s, out)
     }
 
